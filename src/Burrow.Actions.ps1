@@ -1,27 +1,30 @@
 <#
-    Destructive actions for Burrow. Every one of them:
-      - re-checks the whitelist and the path guard at delete time, not just at scan
-      - honours Recycle Bin mode, and never silently falls back to permanent delete
-      - confirms with a list of exactly what will go
-      - logs each item with its size and whatever was left behind
+    Destructive actions. Every one of them goes through the same steps, in order:
+
+      1. GUARD     refuse critical locations (keys, wallets, password vaults,
+                   mail, game saves, virtual disks, system folders), anything on
+                   the whitelist, and - in Explore and Big files - anything
+                   Windows or an installed program owns
+      2. LOOK      look inside what is left for things that cannot be downloaded
+                   again (keys, wallets, vaults, .env files, Git repositories) and
+                   for cloud-synced folders; those are left out unless the user
+                   types DELETE
+      3. FIT       check the Recycle Bin can hold it - Windows would otherwise
+                   delete it permanently without asking - and leave in place
+                   whatever it cannot
+      4. ASK       show exactly what will go; permanent mode needs DELETE typed
+      5. DRY RUN   with Dry run on, stop here and report what would have happened
+      6. RECORD    journal every item actually removed, so History can undo it
+
+    The guard and the whitelist are re-checked here, at delete time, not trusted
+    from the scan: a lot can change between the two.
 #>
 
 function Get-DeleteMode {
     @{ Recycle = [bool]$ChkRecycle.IsChecked
        Fresh   = [bool]$ChkFresh.IsChecked
+       DryRun  = [bool]$ChkDry.IsChecked
        Cutoff  = (Get-Date).AddHours(-24) }
-}
-
-function Confirm-Delete {
-    param([string]$Title, [array]$Names, [long]$Bytes, [bool]$UseRecycle, [string]$Extra = '')
-    $list = ($Names | Select-Object -First 15) -join "`n"
-    if ($Names.Count -gt 15) { $list += "`n  ... and $($Names.Count - 15) more" }
-    $how = if ($UseRecycle) {
-        "They go to the RECYCLE BIN, so you can put them back.`nDisk space is only freed once you empty the bin.`nWindows may still permanently drop items larger than your bin quota."
-    } else { 'PERMANENT DELETE - this cannot be undone.' }
-    [System.Windows.MessageBox]::Show(
-        ("{0}`n`nTotal: {1} across {2} item(s).`n`n{3}`n`n{4}{5}" -f $Title, (Format-Size $Bytes), $Names.Count, $list, $how, $Extra),
-        'Confirm', 'YesNo', 'Warning')
 }
 
 # Names of the processes in Names that are running right now.
@@ -30,232 +33,386 @@ function Get-RunningProcess {
     @($Names | Where-Object { $_ -and (Get-Process -Name $_ -ErrorAction SilentlyContinue) })
 }
 
+function Update-Ui { $Window.Dispatcher.Invoke([action]{}, 'Render') }
+
+function Add-CsvRow {
+    param([string]$Tab, [string]$Target, [int64]$Before, [int64]$After, [int]$Locked)
+    [pscustomobject]@{ RunAt = (Get-Date -Format 's'); Tab = $Tab; Target = $Target
+        BeforeGB = [math]::Round($Before / 1GB, 3); AfterGB = [math]::Round($After / 1GB, 3)
+        FreedGB = [math]::Round(($Before - $After) / 1GB, 3); Locked = $Locked } |
+        Export-Csv -Path $script:CsvFile -NoTypeInformation -Append -Encoding UTF8
+}
+
+function Format-ItemLine {
+    param([int64]$Bytes, [string]$Name, [string]$Suffix = '')
+    "{0,10}  {1}{2}" -f (Format-Size $Bytes), $Name, $Suffix
+}
+
+<#
+    The one confirmation every delete passes through. Returns 'go' or 'cancel'.
+    Cancel is the default, Enter included.
+#>
+function Confirm-Removal {
+    param([string]$Kicker, [string]$Title, [string[]]$Lines, [int64]$Bytes, $Mode, [string[]]$Notes = @())
+    $count = @($Lines).Count
+    $what = "{0} across {1} item{2}" -f (Format-Size $Bytes), $count, $(if ($count -ne 1) { 's' } else { '' })
+    $cancel = @{ Id = 'cancel'; Text = 'CANCEL'; Default = $true; Cancel = $true }
+    if ($Mode.DryRun) {
+        return Show-BurrowDialog -Kicker "$Kicker / dry run" -Title $Title -List $Lines -Notes $Notes `
+            -Message "DRY RUN: Burrow takes every decision a real run would - same checks, same numbers - for $what, and deletes nothing." `
+            -Buttons @($cancel, @{ Id = 'go'; Text = 'PREVIEW'; Kind = 'Blue' })
+    }
+    if ($Mode.Recycle) {
+        return Show-BurrowDialog -Kicker $Kicker -Title $Title -List $Lines -Notes $Notes `
+            -Message "$what will go to the Recycle Bin. History can put all of it back; the space is freed when the bin is emptied." `
+            -Buttons @($cancel, @{ Id = 'go'; Text = 'MOVE TO RECYCLE BIN'; Kind = 'Primary' })
+    }
+    Show-BurrowDialog -Tone Danger -Kicker "$Kicker / permanent" -Title $Title -List $Lines -Notes $Notes -TypeWord 'DELETE' `
+        -Message "$what will be DELETED PERMANENTLY. There is no undo - not from the Recycle Bin, not from History." `
+        -Buttons @($cancel, @{ Id = 'go'; Text = 'DELETE PERMANENTLY'; Kind = 'Primary'; Typed = $true })
+}
+
+# ================================================================ GUARD ======
+# Why Path must not be deleted from a tab, or $null.
+function Get-PathRefusal {
+    param([string]$Path, [switch]$SystemOwned)
+    if (Test-Whitelisted $Path) { return 'on your whitelist' }
+    if ($SystemOwned -and (Test-SystemOwnedPath $Path)) { return 'Windows or an installed program owns it - remove programs from the Apps tab' }
+    try { Assert-SafePath $Path | Out-Null } catch { return ("$($_.Exception.Message)" -replace '^critical: ', 'protected: ') }
+    if ($SystemOwned) {
+        # Nothing Burrow has decided not to delete (a WSL disk, the Installer
+        # cache), nor any folder that contains one.
+        $known = Find-KnownLocation $Path (Get-KnownIndex)
+        if ($known) {
+            $hard = @($known.Entries | Where-Object { $_.Risk -in 'manual', 'blocked' })
+            if ($hard) {
+                $how = if ($known.Contains) { 'it contains' } else { 'it is' }
+                return "$how $($hard[0].Name), which Burrow will not delete - hover the row for how to reclaim it"
+            }
+        }
+    }
+    $null
+}
+
+# Folders of downloaded dependencies: re-downloadable by definition, and full of
+# test certificates that would look like keys.
+$script:DependencyLeaf = @('node_modules', '.venv', 'venv', 'site-packages', '__pycache__', '.gradle', '.m2', '.nuget', '.cargo',
+                           '.pnpm-store', 'bower_components', 'vendor')
+
+<#
+    What makes Path look irreplaceable: things inside it that cannot be
+    downloaded again, or a cloud-synced location (a delete there is a delete on
+    every device). Partial: too many files to look at them all.
+#>
+function Get-Irreplaceable {
+    param([string]$Path, [switch]$SkipContent)
+    $out = [pscustomobject]@{ Reasons = @(); Partial = $false; Scanned = 0 }
+    $cloud = Test-CloudSyncPath $Path
+    if ($cloud) { $out.Reasons += "inside $($cloud.Name): deleting it here deletes it in the cloud and on every synced device" }
+    if ($SkipContent -or $script:DependencyLeaf -contains ([IO.Path]::GetFileName($Path.TrimEnd('\')).ToLower())) { return $out }
+    $scan = Find-SensitiveContent -Path $Path -MaxEntries 30000 -MaxHits 4
+    $out.Scanned = $scan.Scanned
+    $root = $Path.TrimEnd('\')
+    foreach ($h in $scan.Hits) {
+        $rel = if ($h.Path.Length -gt $root.Length) { $h.Path.Substring($root.Length).TrimStart('\') } else { [IO.Path]::GetFileName($h.Path) }
+        $out.Reasons += "$($h.Why): $rel"
+    }
+    if ($scan.Truncated -and -not $scan.Hits.Count) {
+        $out.Partial = $true
+        $out.Reasons += 'over 30,000 files - too many to look at them all, so Burrow cannot vouch for what is inside'
+    }
+    $out
+}
+
+<#
+    Explore, Big files, Purge and Leftovers: removes whole paths. Items are rows
+    (or objects) with Name, Path and Bytes. Returns what was removed, or $null
+    when nothing was (refused, cancelled or a dry run).
+#>
+function Invoke-PathRemoval {
+    param([string]$Tab, [string]$Kicker, [string]$Title, [object[]]$Items, [string[]]$Notes = @(),
+          [switch]$SystemOwned, [switch]$SkipContentScan)
+    $m = Get-DeleteMode
+
+    # 1. GUARD
+    $ok = New-Object System.Collections.Generic.List[object]
+    $refused = @()
+    foreach ($it in $Items) {
+        $why = Get-PathRefusal $it.Path -SystemOwned:$SystemOwned
+        if ($why) { $refused += "$($it.Name)  -  $why"; Write-BurrowLog "  REFUSED $($it.Path) - $why" 'WARN' }
+        else { $ok.Add($it) }
+    }
+    if ($ok.Count -eq 0) {
+        [void](Show-BurrowDialog -Kicker 'protected' -Title 'Burrow will not delete any of these' -List $refused `
+            -Message 'Each one is something Burrow protects, whatever is ticked.')
+        $Status.Text = 'Nothing deleted - everything ticked is protected.'
+        return $null
+    }
+
+    # 2. LOOK
+    $flagged = @(); $i = 0
+    foreach ($it in $ok) {
+        $i++
+        $Status.Text = "Looking inside $i of $($ok.Count) for keys, wallets, vaults and repositories: $($it.Name)"
+        Update-Ui
+        $irr = Get-Irreplaceable $it.Path -SkipContent:$SkipContentScan
+        if ($irr.Reasons) { $flagged += [pscustomobject]@{ Item = $it; Reasons = $irr.Reasons } }
+    }
+    if ($flagged) {
+        $lines = foreach ($f in $flagged) { $f.Item.Name; foreach ($r in $f.Reasons) { "    $r" } }
+        $ans = Show-BurrowDialog -Tone Danger -Kicker 'second check' -TypeWord 'DELETE' -List $lines `
+            -Title $(if ($flagged.Count -eq 1) { 'This may hold something irreplaceable' } else { "$($flagged.Count) of these may hold something irreplaceable" }) `
+            -Message 'Burrow looked inside before deleting and found things that cannot be downloaded or rebuilt. They are left out unless you say otherwise.' `
+            -Buttons @(@{ Id = 'cancel'; Text = 'CANCEL'; Cancel = $true },
+                       @{ Id = 'include'; Text = 'DELETE THEM TOO'; Kind = 'Primary'; Typed = $true },
+                       @{ Id = 'skip'; Text = 'LEAVE THEM OUT'; Kind = 'Blue'; Default = $true })
+        switch ($ans) {
+            'skip' {
+                $leave = @($flagged | ForEach-Object { $_.Item })
+                foreach ($l in $leave) { [void]$ok.Remove($l); Write-BurrowLog "  LEFT OUT (irreplaceable) $($l.Path)" }
+            }
+            'include' { foreach ($f in $flagged) { Write-BurrowLog "  INCLUDED on request despite: $($f.Item.Path) - $($f.Reasons -join '; ')" 'WARN' } }
+            default { $Status.Text = 'Cancelled. Nothing was deleted.'; return $null }
+        }
+        if ($ok.Count -eq 0) { $Status.Text = 'Nothing left to delete - everything ticked was left out.'; return $null }
+    }
+
+    # 3. FIT
+    $notes = @($Notes)
+    $stays = @()
+    if ($m.Recycle) {
+        foreach ($it in $ok) {
+            $why = Test-RecycleRefusal ([int64]$it.Bytes) (Get-RecycleBinPolicy $it.Path)
+            if ($why) { $stays += $it; $notes += "$($it.Name): $why. It will be LEFT IN PLACE, never deleted permanently behind your back - untick Recycle Bin to delete it." }
+        }
+    }
+    if ($refused) {
+        $notes += "Not included, protected: " + (($refused | Select-Object -First 4) -join ';  ') +
+                  $(if ($refused.Count -gt 4) { "  ... and $($refused.Count - 4) more" } else { '' })
+    }
+
+    # 4. ASK
+    $sum = [int64](($ok | Measure-Object Bytes -Sum).Sum)
+    $lines = @($ok | ForEach-Object { Format-ItemLine $_.Bytes $_.Name })
+    if ((Confirm-Removal -Kicker $Kicker -Title $Title -Lines $lines -Bytes $sum -Mode $m -Notes $notes) -ne 'go') {
+        $Status.Text = 'Cancelled. Nothing was deleted.'
+        return $null
+    }
+
+    # 5. DRY RUN
+    if ($m.DryRun) {
+        $would = [int64](($ok | Where-Object { $stays -notcontains $_ } | Measure-Object Bytes -Sum).Sum)
+        Write-BurrowLog "DRY RUN $Tab - would remove $(Format-Size $would) from $($ok.Count - $stays.Count) item(s)"
+        [void](Show-BurrowDialog -Kicker "$Kicker / dry run" -Title "Would remove $(Format-Size $would)" -List $lines `
+            -Message 'Nothing was deleted. Turn Dry run off to do it for real.' `
+            -Notes @($stays | ForEach-Object { "Would stay: $($_.Name) - too big for the Recycle Bin" }))
+        $Status.Text = "Dry run: would remove $(Format-Size $would). Nothing was deleted."
+        return $null
+    }
+
+    # 6. RECORD (and remove)
+    Reset-BinRefusal
+    $run = Start-BurrowRun -Tab $Tab -Mode $(if ($m.Recycle) { 'recycle' } else { 'permanent' }) -Targets @($ok | ForEach-Object { $_.Path })
+    Write-BurrowLog ('=' * 70); Write-BurrowLog "$($Tab.ToUpper()) - $($ok.Count) item(s), recycle=$($m.Recycle)"
+    $freed = [int64]0; $left = @(); $i = 0
+    foreach ($it in $ok) {
+        $i++
+        $Status.Text = "Removing $i of $($ok.Count): $($it.Name)"
+        Update-Ui
+        if (-not (Test-Path -LiteralPath $it.Path)) { continue }
+        $before = [int64](Get-TreeBytes $it.Path)
+        $locked = 0
+        [void](Remove-Batch @($it.Path) $m.Recycle ([ref]$locked) @{ $it.Path = $before })
+        $after = if (Test-Path -LiteralPath $it.Path) { [int64](Get-TreeBytes $it.Path) } else { [int64]0 }
+        $freed += [math]::Max([int64]0, $before - $after)
+        if ($after -gt 0) { $left += Format-ItemLine $after $it.Name }
+        Write-BurrowLog "  $(Format-Size ($before - $after)) of $(Format-Size $before)  $($it.Path)"
+        Add-CsvRow $Tab $it.Path $before $after $locked
+    }
+    Complete-BurrowRun -Bytes $freed
+    Write-BurrowLog "$($Tab.ToUpper()) removed $(Format-Size $freed)"
+
+    $resultNotes = @()
+    if ($left) { $resultNotes += "Still there (in use, or refused by the bin): " + (($left | Select-Object -First 5) -join ';  ') }
+    Show-RunResult -Run $run -Bytes $freed -Mode $m -Kicker $Kicker -Title "Removed $(Format-Size $freed)" -Notes $resultNotes
+    Update-DriveBar
+    [pscustomobject]@{ Freed = $freed; Removed = @($ok | Where-Object { -not (Test-Path -LiteralPath $_.Path) }) }
+}
+
+<#
+    After a real run: what happened, with UNDO and EMPTY RECYCLE BIN when they
+    apply. Bin refusals are listed by name, not as a bare count.
+#>
+function Show-RunResult {
+    param($Run, [int64]$Bytes, $Mode, [string]$Kicker, [string]$Title, [string[]]$List = @(), [string[]]$Notes = @())
+    $notes = @($Notes)
+    foreach ($b in ($script:BinRefusals | Select-Object -First 6)) { $notes += "Not recycled, left in place: $($b.Path) - $($b.Why)" }
+    if ($script:BinRefusals.Count -gt 6) { $notes += "... and $($script:BinRefusals.Count - 6) more left in place - see the log." }
+    $buttons = @()
+    if ($Mode.Recycle -and $Run -and $Run.Items -gt 0) { $buttons += @{ Id = 'undo'; Text = 'UNDO' } }
+    if ($Mode.Recycle -and $Bytes -gt 0) { $buttons += @{ Id = 'empty'; Text = 'EMPTY RECYCLE BIN' } }
+    $buttons += @{ Id = 'done'; Text = 'DONE'; Kind = 'Blue'; Default = $true; Cancel = $true }
+    $msg = if ($Mode.Recycle) { "Moved $(Format-Size $Bytes) to the Recycle Bin. The space comes back when the bin is emptied; until then UNDO, or the History tab, puts every item back." }
+           else { "Deleted $(Format-Size $Bytes) permanently." }
+    $ans = Show-BurrowDialog -Kicker "$Kicker / done" -Title $Title -Message $msg -List $List -Notes $notes -Buttons $buttons
+    switch ($ans) {
+        'undo'  { Invoke-RestoreRun -RunId $Run.Id -NoConfirm }
+        'empty' { Clear-AllRecycleBin }
+    }
+}
+
+<#
+    Empties the bin on every drive. Asks first: it is the one step that turns
+    every Recycle Bin run - Burrow's and everyone else's - permanent.
+#>
+function Clear-AllRecycleBin {
+    $ans = Show-BurrowDialog -Tone Danger -Kicker 'recycle bin' -Title 'Empty the Recycle Bin on every drive?' `
+        -Message 'This is permanent. Everything in the bin goes - from Burrow and from anything else - and History can no longer put those runs back.' `
+        -Buttons @(@{ Id = 'cancel'; Text = 'CANCEL'; Default = $true; Cancel = $true }, @{ Id = 'go'; Text = 'EMPTY IT'; Kind = 'Primary' })
+    if ($ans -ne 'go') { return }
+    $sysDrive = $env:SystemDrive.TrimEnd(':')
+    $b4 = (Get-PSDrive $sysDrive).Free
+    # Clear-RecycleBin with no drive walks every volume and throws on the first
+    # one without a bin, abandoning the rest. Per drive, and only claim what
+    # succeeded.
+    $okDrives = @(); $badDrives = @()
+    foreach ($dl in (Get-PSDrive -PSProvider FileSystem | Where-Object { $null -ne $_.Free -and $_.Name.Length -eq 1 })) {
+        try { Clear-RecycleBin -DriveLetter $dl.Name -Force -ErrorAction Stop; $okDrives += $dl.Name }
+        catch { $badDrives += $dl.Name }
+    }
+    $af = (Get-PSDrive $sysDrive).Free
+    $gain = $af - $b4
+    Write-BurrowLog ("Recycle Bin: emptied on {0}; nothing to empty on {1}; {2}: free {3}" -f
+        (($okDrives -join ',') -replace '^$', 'none'), (($badDrives -join ',') -replace '^$', 'none'), $sysDrive, (Format-Size $gain))
+    $Status.Text = if ($okDrives) { "Bin emptied. $($sysDrive): free is now $(Format-Size $af) (+$(Format-Size ([math]::Max(0, $gain))))." }
+                   else { "The Recycle Bin was already empty. $($sysDrive): free is $(Format-Size $af)." }
+    Update-DriveBar
+}
+
+# =============================================================== RESTORE ======
+function Invoke-RestoreRun {
+    param([string]$RunId, [switch]$NoConfirm)
+    $preview = Restore-BurrowRun -RunId $RunId -DryRun
+    if ($preview.Error) {
+        [void](Show-BurrowDialog -Kicker 'history' -Title 'This run cannot be put back' -Message "$($preview.Error).")
+        return
+    }
+    if ($preview.Restored -le 0) {
+        [void](Show-BurrowDialog -Kicker 'history' -Title 'Nothing from this run is in the Recycle Bin any more' `
+            -Message $(if ($preview.Conflicts) { 'What is left would land on top of files that exist now, and Burrow never overwrites.' }
+                       else { 'The bin has been emptied since, or Windows purged the oldest items when it filled up.' }) `
+            -List @($preview.Conflicts | Select-Object -First 20))
+        return
+    }
+    $notes = @()
+    if ($preview.Missing) { $notes += "$($preview.Missing) item(s) are no longer in the bin (emptied, or purged by Windows when it was full)." }
+    if ($preview.Conflicts) { $notes += "$($preview.Conflicts.Count) stay in the bin: something exists at their original path now, and Burrow never overwrites." }
+    if (-not $NoConfirm) {
+        $ans = Show-BurrowDialog -Kicker 'undo' -Title "Put back $($preview.Restored) item(s), $(Format-Size $preview.Bytes)?" `
+            -Message 'Everything goes back exactly where it came from.' -Notes $notes `
+            -Buttons @(@{ Id = 'cancel'; Text = 'CANCEL'; Default = $true; Cancel = $true }, @{ Id = 'go'; Text = 'PUT IT BACK'; Kind = 'Blue' })
+        if ($ans -ne 'go') { $Status.Text = 'Cancelled.'; return }
+    }
+    $Status.Text = 'Putting it back...'
+    Update-Ui
+    $r = Restore-BurrowRun -RunId $RunId
+    $notes = @()
+    if ($r.Missing) { $notes += "$($r.Missing) item(s) were no longer in the bin." }
+    if ($r.Conflicts) { $notes += "$($r.Conflicts.Count) left in the bin - something exists at the original path now." }
+    foreach ($f in ($r.Failed | Select-Object -First 4)) { $notes += "Failed: $f" }
+    [void](Show-BurrowDialog -Kicker 'undo / done' -Title "Put back $($r.Restored) item(s), $(Format-Size $r.Bytes)" `
+        -Message 'Each item is back at its original path.' -Notes $notes)
+    $Status.Text = "Put back $($r.Restored) item(s) from run $RunId."
+    Update-History
+    Update-DriveBar
+}
+
 # ================================================================= CLEAN ======
 function Invoke-Clean {
     $sel = @($Rows | Where-Object Selected)
     if (-not $sel) { $Status.Text = 'Nothing ticked.'; return }
 
-    $blocked = @($sel | Where-Object { $script:Targets[$_.Index].Kind -eq 'Info' })
-    if ($blocked) {
-        $bt = $script:Targets[$blocked[0].Index]
-        [System.Windows.MessageBox]::Show(
-            ("{0} cannot be cleaned from here.`n`n{1}" -f $bt.Name, $bt.Impact),
-            'Not cleanable', 'OK', 'Warning') | Out-Null
+    $info = @($sel | Where-Object { $script:Targets[$_.Index].Kind -eq 'Info' })
+    if ($info) {
+        $bt = $script:Targets[$info[0].Index]
+        [void](Show-BurrowDialog -Kicker 'by hand' -Title "Burrow does not delete $($bt.Name)" -Message $bt.Impact)
         return
     }
 
     $m = Get-DeleteMode
-    $sum = ($sel | Measure-Object Bytes -Sum).Sum
-    $extra = if ($m.Fresh) { "`nAnything changed in the last 24h is skipped (protects in-progress installs)." }
-             else { "`nWARNING: the 24h protection is OFF - an in-progress install could be broken." }
-    $busy = @($sel | ForEach-Object { $t = $script:Targets[$_.Index]; if ($t.Closed -and (Get-RunningProcess $t.Closed)) { $t.Name } })
-    if ($busy) { $extra += "`n`nWill be SKIPPED because the app is open: $($busy -join ', ')" }
-    if ((Confirm-Delete 'Clean these caches?' ($sel | ForEach-Object { "  - $($_.Name)  ($($_.SizeText))" }) $sum $m.Recycle $extra) -ne 'Yes') {
-        $Status.Text = 'Cancelled.'; return
-    }
+    # The Recycle Bin target goes first, so it can never empty what this same
+    # run has just recycled - which would quietly make the whole run permanent.
+    $bins = @($sel | Where-Object { $script:Targets[$_.Index].Kind -eq 'RecycleBin' })
+    $sel  = $bins + @($sel | Where-Object { $script:Targets[$_.Index].Kind -ne 'RecycleBin' })
+    $sum  = [int64](($sel | Measure-Object Bytes -Sum).Sum)
 
-    $sysDrive  = $env:SystemDrive.TrimEnd(':')
-    $freeStart = (Get-PSDrive $sysDrive).Free
-    Write-BurrowLog ('=' * 70); Write-BurrowLog "CLEAN starting - $($sel.Count) item(s), recycle=$($m.Recycle) fresh=$($m.Fresh)"
-    $BtnClean.IsEnabled = $false; $BtnScan.IsEnabled = $false
-    # Measured per target, not inferred from disk free space. Free space moves for
-    # reasons that have nothing to do with us, and in Recycle Bin mode it barely
-    # moves at all - reporting it as "cleaned" is how a cleaner ends up lying.
-    $done = 0; $skippedFresh = 0; $rows = @()
-    $removedBytes = 0; $failed = @(); $partial = @()
-
-    foreach ($row in $sel) {
-        $t = $script:Targets[$row.Index]; $done++
-        $Status.Text = "Cleaning $done of $($sel.Count): $($t.Name)"
-        $Window.Dispatcher.Invoke([action]{}, 'Render')
-
-        $running = if ($t.Closed) { Get-RunningProcess $t.Closed } else { @() }
-        if ($running) {
-            Write-BurrowLog "  $($t.Name) - SKIPPED, still running: $($running -join ', ')" 'WARN'
-            $failed += [pscustomobject]@{ Name = $t.Name; Size = $row.Bytes; Why = "close $($running -join ' / ') first" }
-            continue
-        }
-
-        $paths  = @(Resolve-TargetPaths $t | Where-Object { -not (Test-Whitelisted $_) })
-        $before = [int64]($paths | ForEach-Object { Get-TreeBytes $_ } | Measure-Object -Sum).Sum
-        $locked = 0; $longPath = 0; $freshMark = $skippedFresh
-        Write-BurrowLog "  $($t.Name) - $(Format-Size $before)"
-
-        switch ($t.Kind) {
-            'RecycleBin' {
-                try { Clear-RecycleBin -Force -ErrorAction Stop; Write-BurrowLog '    emptied' }
-                catch { $locked++; Write-BurrowLog "    failed: $($_.Exception.Message)" 'WARN' }
-            }
-            'Command' {
-                try { & $t.Cmd 2>&1 | Out-Null; Write-BurrowLog '    tool ran' }
-                catch { $locked++; Write-BurrowLog "    tool failed: $($_.Exception.Message)" 'WARN' }
-                $global:LASTEXITCODE = 0
-                # A vendor tool only cleans what it considers its cache. `npm cache
-                # clean` empties _cacache and walks straight past _npx, which can
-                # be most of the folder. Sweep is the explicit list of directories
-                # the tool is known to leave behind, so the target is really emptied.
-                foreach ($sp in @($t.Sweep)) {
-                    if ([string]::IsNullOrWhiteSpace($sp) -or -not (Test-Path -LiteralPath $sp)) { continue }
-                    try { Assert-SafePath $sp | Out-Null }
-                    catch { Write-BurrowLog "    REFUSED $sp - $_" 'ERROR'; continue }
-                    $r = Clear-TreeContents -Path $sp -Fresh $m.Fresh -Cutoff $m.Cutoff -Recycle $m.Recycle
-                    $locked += $r.Locked; $longPath += $r.LongPath; $skippedFresh += $r.KeptFresh
-                    Write-BurrowLog "    swept $(Split-Path $sp -Leaf): $($r.Attempted) file(s)"
-                }
-            }
-            'DriverStore' {
-                # pnputil owns the DriverStore. Deleting the folder directly corrupts
-                # Windows' driver database, so removal always goes through pnputil,
-                # one package at a time, and never with /force.
-                if (-not $IsAdmin) {
-                    Write-BurrowLog '    needs Administrator - skipped' 'WARN'
-                    $locked++
-                } else {
-                    foreach ($d in (Get-SupersededDrivers)) {
-                        Write-BurrowLog ("    pnputil /delete-driver {0}  ({1}  {2} v{3})" -f
-                            $d.Published, $(Format-Size $d.Bytes), $d.Original, $d.Version)
-                        $r = & pnputil.exe /delete-driver $d.Published /uninstall 2>&1 | Out-String
-                        $global:LASTEXITCODE = 0
-                        if ($r -match 'success') { Write-BurrowLog '      removed' }
-                        else { $locked++; Write-BurrowLog ("      kept: {0}" -f ($r -replace '\s+',' ').Trim()) 'WARN' }
-                    }
-                }
-            }
-            'Items' {
-                # Whole items: an obsolete extension, an old browser build. Each is
-                # its own unit, so each one is guarded and removed on its own.
-                foreach ($p in $paths) {
-                    try { Assert-SafePath $p | Out-Null }
-                    catch { Write-BurrowLog "    REFUSED $p - $_" 'ERROR'; continue }
-                    $r = Remove-TargetItem -Path $p -Fresh $m.Fresh -Cutoff $m.Cutoff -Recycle $m.Recycle
-                    $locked += $r.Locked; $longPath += $r.LongPath; $skippedFresh += $r.KeptFresh
-                    Write-BurrowLog ("    {0}  {1}" -f $(if ($r.Whole) { 'removed' } else { "partly ($($r.KeptFresh) fresh kept)" }), $p)
-                }
-            }
-            default {
-                foreach ($p in $paths) {
-                    if (-not (Test-Path -LiteralPath $p)) { continue }
-                    try { Assert-SafePath $p | Out-Null }
-                    catch { Write-BurrowLog "    REFUSED $p - $_" 'ERROR'; continue }
-                    # Per FILE, recursively. The old version tested the top-level
-                    # children, so one recently-touched folder protected the whole
-                    # cache under it and the target reported clean while nothing moved.
-                    $r = Clear-TreeContents -Path $p -Fresh $m.Fresh -Cutoff $m.Cutoff -Recycle $m.Recycle
-                    $locked += $r.Locked; $longPath += $r.LongPath; $skippedFresh += $r.KeptFresh
-                    Write-BurrowLog ("    {0} file(s) targeted ({1} folder(s) taken whole), {2} kept fresh ({3}), {4} locked, {5} too-long path" -f
-                        $r.Attempted, $r.Folders, $r.KeptFresh, (Format-Size $r.KeptBytes), $r.Locked, $r.LongPath)
-                    foreach ($bad in ($r.Failed | Select-Object -First 5)) { Write-BurrowLog "      LOCKED $bad" 'WARN' }
-                }
-            }
-        }
-        # VERIFY: re-measure the same paths. This is the only number reported, and
-        # a target that did not actually shrink is called out rather than counted.
-        $after = [int64]($paths | ForEach-Object { Get-TreeBytes $_ } | Measure-Object -Sum).Sum
-        $gone  = $before - $after
-        $removedBytes += [math]::Max(0, $gone)
-
-        $tFresh = $skippedFresh - $freshMark
-        if ($before -gt 1MB -and $gone -le 0) {
-            # Name the actual reason. "nothing removable" was being printed over
-            # three different causes, which is how a target that never had a
-            # chance looked identical to one that was genuinely already empty.
-            $why = if ($t.Admin -and -not $IsAdmin) { 'needs Administrator' }
-                   elseif ($tFresh -gt 0 -and $locked -eq 0 -and $longPath -eq 0) {
-                       "all $tFresh file(s) changed in the last 24h - untick 'Protect changed <24h' to take them" }
-                   elseif ($longPath -gt 0) { "$longPath file(s) have paths too long for the Recycle Bin - untick Recycle Bin to remove them" }
-                   elseif ($locked) { "$locked file(s) in use - close the app that owns them" }
-                   else { 'nothing removable' }
-            $failed += [pscustomobject]@{ Name = $t.Name; Size = $before; Why = $why }
-            Write-BurrowLog "    VERIFY: nothing removed ($(Format-Size $before) still there) - $why" 'WARN'
-        } else {
-            Write-BurrowLog "    VERIFY: removed $(Format-Size $gone), $(Format-Size $after) remains, $locked locked, $tFresh kept fresh"
-            if ($tFresh -gt 0 -or $longPath -gt 0 -or $locked -gt 0) {
-                $partial += [pscustomobject]@{ Name = $t.Name; Left = $after
-                    Why = $(if ($tFresh)   { "$tFresh file(s) newer than 24h" }
-                            elseif ($longPath) { "$longPath path(s) too long for the Recycle Bin" }
-                            else { "$locked file(s) in use" }) }
-            }
-        }
-        # The grid must agree with what just happened, immediately - not only
-        # after the rescan finishes.
-        $row.Bytes = $after; $row.SizeText = Format-Size $after
-        if ($after -le 0) { $row.Selected = $false }
-
-        $rows += [pscustomobject]@{ RunAt=(Get-Date -Format 's'); Tab='clean'; Target=$t.Name
-            BeforeGB=[math]::Round($before/1GB,3); AfterGB=[math]::Round($after/1GB,3)
-            FreedGB=[math]::Round($gone/1GB,3); Locked=$locked }
-    }
-
-    $freeEnd   = (Get-PSDrive $sysDrive).Free
-    $freeDelta = $freeEnd - $freeStart
-    Write-BurrowLog "TOTAL removed from targets: $(Format-Size $removedBytes)"
-    Write-BurrowLog "Disk free change: $(Format-Size $freeDelta)  (recycle=$($m.Recycle))"
-    Write-BurrowLog "Targets that did not shrink: $($failed.Count); fresh-guard kept $skippedFresh"
-    if ($rows) { $rows | Export-Csv -Path $script:CsvFile -NoTypeInformation -Append -Encoding UTF8 }
-
-    # Say what actually happened, and keep "removed from disk" separate from
-    # "free space went up" - in Recycle Bin mode those are very different numbers.
-    $msg = New-Object System.Text.StringBuilder
+    $notes = @()
+    $notes += if ($m.Fresh) { 'Anything changed in the last 24 hours is skipped, so an install, download or build in progress is never broken.' }
+              else { '24-hour protection is OFF: files changed moments ago go too, and an install in progress could break.' }
+    $busy = @($sel | ForEach-Object { $t = $script:Targets[$_.Index]; if ($t.Closed -and (Get-RunningProcess $t.Closed)) { "$($t.Name) (close $($t.Closed -join ' / '))" } })
+    if ($busy) { $notes += "Skipped because the app is open: $($busy -join ', ')." }
+    $adm = @($sel | ForEach-Object { $t = $script:Targets[$_.Index]; if ($t.Admin -and -not $IsAdmin) { $t.Name } })
+    if ($adm) { $notes += "Skipped without Administrator: $($adm -join ', ')." }
+    if ($bins) { $notes += 'Emptying the Recycle Bin is permanent - it is the one item here that cannot be undone.' }
     if ($m.Recycle) {
-        [void]$msg.AppendLine("Moved $(Format-Size $removedBytes) to the Recycle Bin.")
-        [void]$msg.AppendLine()
-        [void]$msg.AppendLine('Your free space has NOT gone up yet - recycled files still')
-        [void]$msg.AppendLine('occupy the disk until the bin is emptied.')
-    } else {
-        [void]$msg.AppendLine("Deleted $(Format-Size $removedBytes) permanently.")
-        [void]$msg.AppendLine()
-        [void]$msg.AppendLine("$($sysDrive): free space went from $(Format-Size $freeStart) to $(Format-Size $freeEnd).")
-        if ([math]::Abs($freeDelta - $removedBytes) -gt 200MB) {
-            [void]$msg.AppendLine('(These differ because other programs were writing to the disk at the same time.)')
+        foreach ($row in $sel) {
+            $t = $script:Targets[$row.Index]
+            if ($t.Kind -in 'RecycleBin', 'DriverStore') { continue }
+            $first = @(Resolve-TargetPaths $t) | Select-Object -First 1
+            if (-not $first) { continue }
+            $pol = Get-RecycleBinPolicy $first
+            if (-not $pol.Enabled) { $notes += "$($t.Name): $($pol.Why), so nothing there is removed unless you untick Recycle Bin." }
+            elseif ($row.Bytes -gt $pol.MaxBytes) { $notes += "$($t.Name) is bigger than the Recycle Bin on $($pol.Drive) ($(Format-Size $pol.MaxBytes)): Burrow recycles what fits, file by file, and leaves the rest in place." }
         }
     }
-    if ($failed.Count) {
-        [void]$msg.AppendLine()
-        [void]$msg.AppendLine("$($failed.Count) item(s) could NOT be cleaned:")
-        foreach ($f in ($failed | Select-Object -First 6)) {
-            [void]$msg.AppendLine("  - $($f.Name)  ($(Format-Size $f.Size)) - $($f.Why)")
-        }
-    }
-    if ($partial.Count) {
-        [void]$msg.AppendLine()
-        [void]$msg.AppendLine("$($partial.Count) item(s) cleaned only partly:")
-        foreach ($f in ($partial | Select-Object -First 6)) {
-            [void]$msg.AppendLine("  - $($f.Name)  ($(Format-Size $f.Left) left) - $($f.Why)")
-        }
-    }
-    if ($skippedFresh) {
-        [void]$msg.AppendLine()
-        [void]$msg.AppendLine("$skippedFresh file(s) kept because they changed in the last 24h.")
+    $lines = @($sel | ForEach-Object { Format-ItemLine $_.Bytes $_.Name })
+    if ((Confirm-Removal -Kicker 'clean' -Title 'Clean these caches?' -Lines $lines -Bytes $sum -Mode $m -Notes $notes) -ne 'go') {
+        $Status.Text = 'Cancelled. Nothing was deleted.'; return
     }
 
-    if ($m.Recycle -and $removedBytes -gt 0) {
-        [void]$msg.AppendLine()
-        [void]$msg.AppendLine('Empty the Recycle Bin now to actually reclaim the space?')
-        $ans = [System.Windows.MessageBox]::Show($msg.ToString(), 'Done', 'YesNo', 'Information')
-        if ($ans -eq 'Yes') {
-            $b4 = (Get-PSDrive $sysDrive).Free
-            # Clear-RecycleBin with no drive walks every volume and throws on the
-            # first one without a bin, abandoning the rest - then the old code
-            # printed "emptied" anyway. Per-drive, and only claim what succeeded.
-            $okDrives = @(); $badDrives = @()
-            foreach ($dl in (Get-PSDrive -PSProvider FileSystem |
-                             Where-Object { $null -ne $_.Free -and $_.Name.Length -eq 1 })) {
-                try { Clear-RecycleBin -DriveLetter $dl.Name -Force -ErrorAction Stop; $okDrives += $dl.Name }
-                catch { $badDrives += $dl.Name }
-            }
-            $af = (Get-PSDrive $sysDrive).Free
-            $gain = $af - $b4
-            Write-BurrowLog ("Recycle Bin: emptied on {0}; nothing to empty on {1}; {2}: free {3}" -f
-                (($okDrives -join ',') -replace '^$','none'), (($badDrives -join ',') -replace '^$','none'), $sysDrive,
-                $(if ($gain -ge 0) { "+$(Format-Size $gain)" } else { "-$(Format-Size ([math]::Abs($gain)))" }))
-            $Status.Text = if ($okDrives) { "Bin emptied. $($sysDrive): free is now $(Format-Size $af) (+$(Format-Size $gain))." }
-                           else { "Recycle Bin was already empty. $($sysDrive): free is $(Format-Size $af)." }
+    Write-BurrowLog ('=' * 70)
+    Write-BurrowLog "CLEAN starting - $($sel.Count) item(s), recycle=$($m.Recycle) fresh=$($m.Fresh) dryrun=$($m.DryRun)"
+    $BtnClean.IsEnabled = $false; $BtnScan.IsEnabled = $false
+    Reset-BinRefusal
+    $run = if (-not $m.DryRun) { Start-BurrowRun -Tab 'clean' -Mode $(if ($m.Recycle) { 'recycle' } else { 'permanent' }) -Targets @($sel | ForEach-Object { $_.Name }) }
+    # Measured per target, not inferred from free space: that moves for reasons
+    # of its own, and in Recycle Bin mode it barely moves at all.
+    $results = @(); $i = 0
+    foreach ($row in $sel) {
+        $i++
+        $t = $script:Targets[$row.Index]
+        $Status.Text = "$(if ($m.DryRun) { 'Previewing' } else { 'Cleaning' }) $i of $($sel.Count): $($t.Name)"
+        Update-Ui
+        $r = Invoke-TargetClean -Target $t -Recycle $m.Recycle -Fresh $m.Fresh -DryRun $m.DryRun -IsAdmin ([bool]$IsAdmin)
+        $results += $r
+        if (-not $m.DryRun -and -not $r.Skipped) {
+            # The grid agrees with what just happened, immediately.
+            $row.Bytes = $r.After; $row.SizeText = Format-Size $r.After
+            if ($r.After -le 0) { $row.Selected = $false }
+            Add-CsvRow 'clean' $t.Name $r.Before $r.After $r.Locked
         }
-    } else {
-        [void]$msg.AppendLine()
-        [void]$msg.AppendLine("Log: $script:LogFile")
-        [System.Windows.MessageBox]::Show($msg.ToString(), 'Done', 'OK', 'Information') | Out-Null
     }
+    $total = [int64](($results | ForEach-Object { if ($m.DryRun) { $_.Would } else { $_.Removed } } | Measure-Object -Sum).Sum)
+    if ($run) { Complete-BurrowRun -Bytes $total }
+    $BtnClean.IsEnabled = $true; $BtnScan.IsEnabled = $true
+    Write-BurrowLog "CLEAN $(if ($m.DryRun) { 'would remove' } else { 'removed' }) $(Format-Size $total)"
+
+    $list = foreach ($r in $results) {
+        $b = if ($m.DryRun) { $r.Would } else { $r.Removed }
+        $why = if ($r.Skipped) { "  - skipped: $($r.Skipped)" } elseif ($r.Why) { "  - $($r.Why)" } elseif ($r.Partial) { "  - partly: $($r.Partial)" } else { '' }
+        Format-ItemLine $b $r.Name $why
+    }
+    $kept = [int](($results | Measure-Object KeptFresh -Sum).Sum)
+    $resNotes = @()
+    if ($kept) { $resNotes += "$kept file(s) $(if ($m.DryRun) { 'would be' } else { 'were' }) kept because they changed in the last 24 hours." }
+    if ($m.DryRun) {
+        [void](Show-BurrowDialog -Kicker 'clean / dry run' -Title "Would remove $(Format-Size $total)" -List $list -Notes $resNotes `
+            -Message 'Nothing was deleted. Turn Dry run off to do it for real.')
+        $Status.Text = "Dry run: would remove $(Format-Size $total). Nothing was deleted."
+        return
+    }
+    Show-RunResult -Run $run -Bytes $total -Mode $m -Kicker 'clean' -Title "Removed $(Format-Size $total)" -List $list -Notes $resNotes
+    Update-DriveBar
     Start-Scan
 }
 
@@ -263,139 +420,48 @@ function Invoke-Clean {
 function Invoke-Purge {
     $sel = @($PRows | Where-Object Selected)
     if (-not $sel) { $Status.Text = 'Nothing ticked.'; return }
-
-    $m = Get-DeleteMode
-    $sum = ($sel | Measure-Object Bytes -Sum).Sum
+    $notes = @()
     $fresh = @($sel | Where-Object { $_.Days -lt 7 })
-    $extra = if ($fresh) { "`n$($fresh.Count) of these were touched in the last 7 days - those projects look active." } else { '' }
-    if ((Confirm-Delete 'Purge these build artifacts?' ($sel | ForEach-Object { "  - $($_.Kind): $($_.Project)  ($($_.SizeText))" }) $sum $m.Recycle $extra) -ne 'Yes') {
-        $Status.Text = 'Cancelled.'; return
-    }
-
-    Write-BurrowLog ('=' * 70); Write-BurrowLog "PURGE starting - $($sel.Count) folder(s), recycle=$($m.Recycle)"
+    if ($fresh) { $notes += "$($fresh.Count) of these were touched in the last 7 days - those projects look active, and will rebuild on the next build." }
     $BtnPurge.IsEnabled = $false; $BtnPScan.IsEnabled = $false
-    $done = 0; $freed = 0; $rows = @()
-    foreach ($row in $sel) {
-        $done++
-        $Status.Text = "Purging $done of $($sel.Count): $($row.Project)"
-        $Window.Dispatcher.Invoke([action]{}, 'Render')
-        if (-not (Test-Path -LiteralPath $row.Path)) { continue }
-        try { Assert-SafePath $row.Path | Out-Null }
-        catch { Write-BurrowLog "  REFUSED $($row.Path) - $_" 'ERROR'; continue }
-        $before = Get-TreeBytes $row.Path
-        $locked = 0
-        Remove-Batch @($row.Path) $m.Recycle ([ref]$locked) | Out-Null
-        $after = Get-TreeBytes $row.Path
-        $freed += ($before - $after)
-        Write-BurrowLog "  $($row.Kind)  $($row.Path)  freed $(Format-Size ($before-$after))"
-        $rows += [pscustomobject]@{ RunAt=(Get-Date -Format 's'); Tab='purge'; Target=$row.Path
-            BeforeGB=[math]::Round($before/1GB,3); AfterGB=[math]::Round($after/1GB,3)
-            FreedGB=[math]::Round(($before-$after)/1GB,3); Locked=$locked }
-    }
-    if ($rows) { $rows | Export-Csv -Path $script:CsvFile -NoTypeInformation -Append -Encoding UTF8 }
-    Write-BurrowLog "PURGE freed $(Format-Size $freed)"
-    $where = if ($m.Recycle) { ' (in the Recycle Bin until you empty it)' } else { '' }
-    [System.Windows.MessageBox]::Show(("Purged {0} from {1} folder(s){2}." -f (Format-Size $freed), $sel.Count, $where), 'Done', 'OK', 'Information') | Out-Null
+    # The scan already looked inside each folder for keys and repositories, so
+    # only the cloud check runs again here.
+    $res = Invoke-PathRemoval -Tab 'purge' -Kicker 'purge' -Title 'Purge these build artifacts?' -Items $sel -Notes $notes -SkipContentScan
     $BtnPurge.IsEnabled = $true; $BtnPScan.IsEnabled = $true
-    Start-PurgeScan
+    if ($res) { Remove-GoneRow $PRows }
+}
+
+# Drops rows whose path no longer exists - cheaper and truer than a rescan.
+function Remove-GoneRow {
+    param($Collection)
+    foreach ($r in @($Collection)) { if (-not (Test-Path -LiteralPath $r.Path)) { [void]$Collection.Remove($r) } }
+    Update-Total
 }
 
 # ============================================================= BIG FILES ======
 function Invoke-DeleteFiles {
     $sel = @($FRows | Where-Object Selected)
     if (-not $sel) { $Status.Text = 'Nothing ticked.'; return }
-    $m = Get-DeleteMode
-    $sum = ($sel | Measure-Object Bytes -Sum).Sum
-    $extra = "`nBurrow has no idea what these files are. Make sure you do."
-    if ((Confirm-Delete 'Delete these files?' ($sel | ForEach-Object { "  - $($_.Name)  ($($_.SizeText))" }) $sum $m.Recycle $extra) -ne 'Yes') {
-        $Status.Text = 'Cancelled.'; return
-    }
-    Write-BurrowLog ('=' * 70); Write-BurrowLog "FILE delete - $($sel.Count) file(s), recycle=$($m.Recycle)"
-    $batch = New-Object System.Collections.Generic.List[string]
-    foreach ($r in $sel) {
-        try { Assert-SafePath $r.Path | Out-Null }
-        catch { Write-BurrowLog "  REFUSED $($r.Path) - $_" 'WARN'; continue }
-        if (Test-Path -LiteralPath $r.Path) { $batch.Add($r.Path); Write-BurrowLog "  $($r.SizeText)  $($r.Path)" }
-    }
-    $locked = 0
-    Remove-Batch $batch.ToArray() $m.Recycle ([ref]$locked) | Out-Null
-    $gone = @($batch | Where-Object { -not (Test-Path -LiteralPath $_) })
-    Write-BurrowLog "FILE delete: $($gone.Count) of $($batch.Count) removed"
-    [System.Windows.MessageBox]::Show(("Removed {0} of {1} file(s)." -f $gone.Count, $batch.Count), 'Done', 'OK', 'Information') | Out-Null
-    Start-FileScan
+    $res = Invoke-PathRemoval -Tab 'files' -Kicker 'big files' -Title 'Delete these files?' -Items $sel -SystemOwned `
+        -Notes @('Burrow only knows these are big, not what they are. Make sure you do.')
+    if ($res) { Remove-GoneRow $FRows }
 }
 
 # =============================================================== EXPLORE ======
-<#
-    Explore can delete anything the user points at, so it refuses more than any
-    other tab: on top of the path guard and the whitelist, nothing Windows or an
-    installed program owns, and nothing Burrow has explicitly decided not to
-    delete (a WSL disk, the Installer cache) - nor any folder that contains one.
-#>
-function Get-ExploreRefusal {
-    param([string]$Path)
-    if (Test-SystemOwnedPath $Path) { return 'Windows or an installed program owns it - use the Apps tab' }
-    try { Assert-SafePath $Path | Out-Null } catch { return "$_" }
-    $known = Find-KnownLocation $Path (Get-KnownIndex)
-    if ($known) {
-        $hard = @($known.Entries | Where-Object { $_.Risk -in 'manual', 'blocked' })
-        if ($hard) {
-            $how = if ($known.Contains) { 'it contains' } else { 'it is' }
-            return "$how $($hard[0].Name), which Burrow will not delete - hover the row for how to reclaim it"
-        }
-    }
-    $null
-}
-
 function Invoke-ExploreDelete {
     $sel = @($ERows | Where-Object Selected)
     if (-not $sel) { $Status.Text = 'Nothing ticked.'; return }
-
-    $ok = @(); $refused = @()
-    foreach ($r in $sel) {
-        $why = Get-ExploreRefusal $r.Path
-        if ($why) { $refused += "  - $($r.Name)  ($why)" } else { $ok += $r }
-    }
-    if (-not $ok) {
-        [System.Windows.MessageBox]::Show("None of these can be deleted from Explore:`n`n$($refused -join "`n")",
-            'Protected', 'OK', 'Warning') | Out-Null
-        return
-    }
-
-    $m = Get-DeleteMode
-    $sum = ($ok | Measure-Object Bytes -Sum).Sum
-    $extra = "`nBurrow does not know what most folders are. Hover a row to see what it does know."
-    $cleanable = @($ok | Where-Object { $_.Known -and $_.Known -notlike 'has:*' })
-    if ($cleanable) { $extra += "`n`nThe Clean tab already handles $($cleanable.Count) of these more carefully (per-file 24h guard)." }
-    if ($refused) { $extra += "`n`nWILL NOT be deleted:`n$($refused -join "`n")" }
-    if ((Confirm-Delete 'Delete these from disk?' ($ok | ForEach-Object { "  - $($_.Name)  ($($_.SizeText))" }) $sum $m.Recycle $extra) -ne 'Yes') {
-        $Status.Text = 'Cancelled.'; return
-    }
-
-    Write-BurrowLog ('=' * 70); Write-BurrowLog "EXPLORE delete - $($ok.Count) item(s) in $script:ExplorePathNow, recycle=$($m.Recycle)"
+    $notes = @('Burrow does not know what most folders are. Hover a row to see what it does know.')
+    $cleanable = @($sel | Where-Object { $_.Known -and $_.Known -notlike 'has:*' })
+    if ($cleanable) { $notes += "The Clean tab already handles $($cleanable.Count) of these more carefully, file by file with the 24-hour guard." }
     $BtnEDel.IsEnabled = $false
-    $rows = @(); $freed = 0
-    foreach ($r in $ok) {
-        $Status.Text = "Deleting $($r.Name)..."
-        $Window.Dispatcher.Invoke([action]{}, 'Render')
-        $before = Get-TreeBytes $r.Path
-        $locked = 0
-        Remove-Batch @($r.Path) $m.Recycle ([ref]$locked) | Out-Null
-        $after = Get-TreeBytes $r.Path
-        $freed += ($before - $after)
-        Write-BurrowLog "  $(Format-Size ($before - $after)) of $(Format-Size $before)  $($r.Path)"
-        $rows += [pscustomobject]@{ RunAt=(Get-Date -Format 's'); Tab='explore'; Target=$r.Path
-            BeforeGB=[math]::Round($before/1GB,3); AfterGB=[math]::Round($after/1GB,3)
-            FreedGB=[math]::Round(($before-$after)/1GB,3); Locked=$locked }
-    }
-    if ($rows) { $rows | Export-Csv -Path $script:CsvFile -NoTypeInformation -Append -Encoding UTF8 }
-    Write-BurrowLog "EXPLORE removed $(Format-Size $freed)"
-    $where = if ($m.Recycle) { ' (in the Recycle Bin until you empty it)' } else { '' }
-    [System.Windows.MessageBox]::Show(("Removed {0}{1}." -f (Format-Size $freed), $where), 'Done', 'OK', 'Information') | Out-Null
+    $res = Invoke-PathRemoval -Tab 'explore' -Kicker 'explore' -Title "Delete from $($script:ExplorePathNow)?" -Items $sel -Notes $notes -SystemOwned
     $BtnEDel.IsEnabled = $true
-    # Every cached size above this folder is now wrong.
-    $script:ExploreCache.Clear()
-    Open-ExploreFolder $script:ExplorePathNow -Force
+    if ($res) {
+        # Every cached size above this folder is now wrong.
+        $script:ExploreCache.Clear()
+        Open-ExploreFolder $script:ExplorePathNow -Force
+    }
 }
 
 # ================================================================== APPS ======
@@ -404,22 +470,28 @@ function Invoke-Uninstall {
     if (-not $sel) { $Status.Text = 'Nothing ticked.'; return }
     $noUn = @($sel | Where-Object { -not $_.Uninstall })
     if ($noUn) {
-        [System.Windows.MessageBox]::Show(
-            ("{0} has no registered uninstaller, so Burrow cannot remove it safely.`n`nUntick it and try again." -f $noUn[0].Name),
-            'No uninstaller', 'OK', 'Warning') | Out-Null
+        [void](Show-BurrowDialog -Kicker 'apps' -Title "$($noUn[0].Name) has no uninstaller" `
+            -Message 'It registered no uninstaller, so Burrow cannot remove it safely. Untick it and try again.')
         return
     }
-    $answer = [System.Windows.MessageBox]::Show(
-        ("Uninstall {0} application(s)?`n`n{1}`n`nEach vendor uninstaller runs in turn. Some will show their own window and ask questions - answer them as they appear.`n`nThis is NOT undoable by the Recycle Bin." -f
-            $sel.Count, (($sel | ForEach-Object { "  - $($_.Name)  ($($_.SizeText))" }) -join "`n")),
-        'Confirm uninstall', 'YesNo', 'Warning')
-    if ($answer -ne 'Yes') { $Status.Text = 'Cancelled.'; return }
+    if ($ChkDry.IsChecked) {
+        [void](Show-BurrowDialog -Kicker 'apps / dry run' -Title "Would uninstall $($sel.Count) application(s)" `
+            -List @($sel | ForEach-Object { Format-ItemLine $_.Bytes $_.Name }) `
+            -Message 'Nothing was run. Each would go through its own vendor uninstaller, one at a time.')
+        return
+    }
+    $ans = Show-BurrowDialog -Kicker 'apps' -Title "Uninstall $($sel.Count) application(s)?" `
+        -List @($sel | ForEach-Object { Format-ItemLine $_.Bytes $_.Name }) `
+        -Message 'Each vendor uninstaller runs in turn. Some show their own window and ask questions - answer them as they appear.' `
+        -Notes @('Not undoable from Burrow or the Recycle Bin: to get an app back, reinstall it.') `
+        -Buttons @(@{ Id = 'cancel'; Text = 'CANCEL'; Default = $true; Cancel = $true }, @{ Id = 'go'; Text = 'UNINSTALL'; Kind = 'Primary' })
+    if ($ans -ne 'go') { $Status.Text = 'Cancelled.'; return }
 
     Write-BurrowLog ('=' * 70); Write-BurrowLog "UNINSTALL - $($sel.Count) app(s)"
     $script:LastUninstalled = @()
     foreach ($a in $sel) {
         $Status.Text = "Uninstalling $($a.Name)..."
-        $Window.Dispatcher.Invoke([action]{}, 'Render')
+        Update-Ui
         $cmd = Split-UninstallString $a.Uninstall
         Write-BurrowLog "  $($a.Name)  ($($a.SizeText))  ->  $($cmd.FilePath) $($cmd.Arguments)"
         try {
@@ -429,7 +501,7 @@ function Invoke-Uninstall {
             $script:LastUninstalled += $a.Name
         } catch { Write-BurrowLog "    FAILED: $($_.Exception.Message)" 'ERROR' }
     }
-    $Status.Text = "Uninstalled $($script:LastUninstalled.Count). Click 'Find leftovers' to sweep what they left behind."
+    $Status.Text = "Uninstalled $($script:LastUninstalled.Count). Press FIND LEFTOVERS to sweep what they left behind."
     Start-AppScan
 }
 
@@ -444,50 +516,72 @@ function Find-Leftovers {
     if (-not $terms) { $Status.Text = 'That name is too generic to search for safely.'; return }
 
     $Status.Text = "Searching for leftovers of: $($names -join ', ')..."
-    $Window.Dispatcher.Invoke([action]{}, 'Render')
+    Update-Ui
     Write-BurrowLog "LEFTOVERS search terms: $($terms -join ', ')"
 
     # Every OTHER installed app's folder is off limits, whatever its name.
     $keep = @($ARows | Where-Object { -not $_.Selected -and $_.Location } | ForEach-Object { $_.Location })
-    $uniq = Find-LeftoverFolders -Terms $terms -KeepLocations $keep
-    $ruq  = Find-LeftoverRegistryKeys -Terms $terms
+    $uniq = @(Find-LeftoverFolders -Terms $terms -KeepLocations $keep)
+    $ruq  = @(Find-LeftoverRegistryKeys -Terms $terms)
+    foreach ($k in $ruq) { Write-BurrowLog "  REG  $k" }
 
-    if (-not $uniq -and -not $ruq) {
-        [System.Windows.MessageBox]::Show('No leftovers found. Clean uninstall.', 'Leftovers', 'OK', 'Information') | Out-Null
-        $Status.Text = 'No leftovers found.'; return
-    }
-
-    $sizes = @{}
-    foreach ($p in $uniq) { $sizes[$p] = Get-TreeBytes $p }
-    $total = ($sizes.Values | Measure-Object -Sum).Sum
-    $listing = ($uniq | Sort-Object { -$sizes[$_] } | Select-Object -First 20 |
-                ForEach-Object { "  $(Format-Size $sizes[$_])  $_" }) -join "`n"
-    $reg = if ($ruq) { "`n`nRegistry keys (not removed automatically):`n" + (($ruq | Select-Object -First 10) -join "`n") } else { '' }
-
-    Write-BurrowLog "LEFTOVERS: $($uniq.Count) folders, $(Format-Size $total); $($ruq.Count) registry keys"
-    foreach ($p in $uniq) { Write-BurrowLog "  $(Format-Size $sizes[$p])  $p" }
-    foreach ($k in $ruq)  { Write-BurrowLog "  REG  $k" }
     if (-not $uniq) {
-        [System.Windows.MessageBox]::Show("No leftover folders. Registry keys found (not removed):`n$($reg.Trim())", 'Leftovers', 'OK', 'Information') | Out-Null
-        $Status.Text = 'Only registry keys found - listed in the log.'; return
+        [void](Show-BurrowDialog -Kicker 'leftovers' -Title $(if ($ruq) { 'No leftover folders' } else { 'No leftovers. A clean uninstall.' }) `
+            -Message $(if ($ruq) { 'These registry keys were found. Burrow does not remove registry keys; they are listed in the log too.' } else { '' }) `
+            -List @($ruq | Select-Object -First 20))
+        $Status.Text = if ($ruq) { 'Only registry keys found - listed in the log.' } else { 'No leftovers found.' }
+        return
     }
 
-    $m = Get-DeleteMode
-    $answer = [System.Windows.MessageBox]::Show(
-        ("Found {0} leftover folder(s), {1}:`n`n{2}{3}`n`nDelete the folders now?`n{4}`n`nRead the list first - a shared folder like 'Common Files' should NOT be removed." -f
-            $uniq.Count, (Format-Size $total), $listing, $reg,
-            $(if ($m.Recycle) { 'They go to the Recycle Bin.' } else { 'PERMANENT.' })),
-        'Leftovers found', 'YesNo', 'Warning')
-    if ($answer -ne 'Yes') { $Status.Text = "$($uniq.Count) leftovers found - listed in the log, nothing deleted."; return }
+    $items = @($uniq | ForEach-Object { [pscustomobject]@{ Name = $_; Path = $_; Bytes = [int64](Get-TreeBytes $_) } } | Sort-Object Bytes -Descending)
+    Write-BurrowLog "LEFTOVERS: $($items.Count) folders, $(Format-Size (($items | Measure-Object Bytes -Sum).Sum)); $($ruq.Count) registry keys"
+    $notes = @("Read the list first: a shared folder such as 'Common Files' should NOT be removed.")
+    if ($ruq) { $notes += "$($ruq.Count) registry key(s) were found too. Burrow lists them in the log but never removes registry keys." }
+    [void](Invoke-PathRemoval -Tab 'leftovers' -Kicker 'leftovers' -Title "Remove $($items.Count) leftover folder(s)?" -Items $items -Notes $notes)
+}
 
-    $batch = New-Object System.Collections.Generic.List[string]
-    foreach ($p in $uniq) {
-        try { Assert-SafePath $p | Out-Null; $batch.Add($p) }
-        catch { Write-BurrowLog "  REFUSED $p - $_" 'ERROR' }
+# =========================================================== MAINTENANCE ======
+function Invoke-Maintenance {
+    if (Test-JobRunning 'maint') { return }
+    $sel = @($TRows | Where-Object Selected)
+    if (-not $sel) { $Status.Text = 'Tick a maintenance job first.'; return }
+    $notes = @()
+    $adm = @($sel | Where-Object { $_.Admin -and -not $IsAdmin })
+    if ($adm) { $notes += "Needs Administrator, so it will only say so: $(($adm | ForEach-Object { $_.Name }) -join ', ')." }
+    if ($sel | Where-Object { $_.Id -eq 'explorer' }) { $notes += 'Restarting Explorer closes open File Explorer windows, and the taskbar vanishes for a few seconds.' }
+    if ($sel | Where-Object { $_.Id -eq 'winsxs' }) { $notes += 'Component cleanup opens its own window and takes 10-20 minutes. Do not interrupt it.' }
+    $list = foreach ($t in $sel) { $t.Name; "    $($t.Preview)" }
+    if ($ChkDry.IsChecked) {
+        [void](Show-BurrowDialog -Kicker 'maintenance / dry run' -Title "Would run $($sel.Count) job(s)" -List $list -Notes $notes `
+            -Message 'Nothing was run. Turn Dry run off to run them.')
+        return
     }
-    $locked = 0
-    Remove-Batch $batch.ToArray() $m.Recycle ([ref]$locked) | Out-Null
-    $gone = @($batch | Where-Object { -not (Test-Path -LiteralPath $_) })
-    Write-BurrowLog "LEFTOVERS removed $($gone.Count) of $($batch.Count)"
-    $Status.Text = "Removed $($gone.Count) leftover folder(s). Registry keys are listed in the log."
+    $ans = Show-BurrowDialog -Kicker 'maintenance' -Title "Run $($sel.Count) job(s)?" -List $list -Notes $notes `
+        -Message 'They run one after another in the background; each result appears under its name.' `
+        -Buttons @(@{ Id = 'cancel'; Text = 'CANCEL'; Default = $true; Cancel = $true }, @{ Id = 'go'; Text = 'RUN'; Kind = 'Blue' })
+    if ($ans -ne 'go') { $Status.Text = 'Cancelled.'; return }
+
+    foreach ($t in $sel) { $t.Result = 'waiting...' }
+    $started = Start-BackgroundJob -Name 'maint' -Vars @{ Runs = @($sel | ForEach-Object { $_.Run }) } -Script @'
+. (Join-Path $SrcDir 'Burrow.Core.ps1')
+. (Join-Path $SrcDir 'Burrow.Health.ps1')
+foreach ($f in $Runs) {
+    $Sync.Current = $f
+    $text = try { (& $f) -join ' ' } catch { "failed: $($_.Exception.Message)" }
+    [void]$Sync.Results.Add([pscustomobject]@{ Run = $f; Text = "$text" })
+}
+'@ -OnItem {
+        param($r)
+        $row = $TRows | Where-Object { $_.Run -eq $r.Run } | Select-Object -First 1
+        if ($row) { $row.Result = "$(Get-Date -Format 'HH:mm')  $($r.Text)"; $row.Selected = $false }
+        Write-BurrowLog "MAINTENANCE $($r.Run): $($r.Text)"
+    } -OnTick {
+        param($job)
+        $Status.Text = "Running: $($job.Sync.Current)"
+    } -OnDone {
+        param($job)
+        $BtnHRun.IsEnabled = $true
+        $Status.Text = if ($job.Failed) { "Maintenance failed: $($job.Failed)" } else { 'Maintenance finished. Each result is under its job.' }
+    }
+    if ($started) { $BtnHRun.IsEnabled = $false; Write-BurrowLog "MAINTENANCE - $(($sel | ForEach-Object { $_.Name }) -join ', ')" }
 }

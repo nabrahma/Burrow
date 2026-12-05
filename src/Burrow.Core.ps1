@@ -7,7 +7,7 @@
     cleanly in all of them and must do nothing on load beyond defining things.
 #>
 
-$script:BurrowVersion = '1.0.0'
+$script:BurrowVersion = '1.1.0'
 
 # Recycle Bin deletion. SHFileOperation with FOF_ALLOWUNDO is the only way to get a
 # genuine undo; Remove-Item is always permanent. Batched (double-null separated) so
@@ -157,6 +157,8 @@ function Assert-SafePath {
     if ($p.ToLower() -match '^[a-z]:$')        { throw 'drive root' }
     if ((Get-ProtectedPath) -contains $p.ToLower()) { throw 'protected location' }
     if (Test-Whitelisted $p)                   { throw 'whitelisted' }
+    $crit = Test-CriticalPath $p
+    if ($crit) { throw "critical: $($crit.Name) - $($crit.Why)" }
     $true
 }
 
@@ -230,3 +232,7 @@ function Invoke-TreeWalk {
 function Get-FixedDriveRoot {
     @((Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3').DeviceID | ForEach-Object { "$_\" })
 }
+
+# The guardrails Assert-SafePath relies on. Loaded from here so that every
+# runspace, the CLI and the tests get them simply by loading the core.
+. (Join-Path $PSScriptRoot 'Burrow.Guard.ps1')

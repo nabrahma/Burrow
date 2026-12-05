@@ -1,6 +1,6 @@
 <#
-    Scanners for Burrow's four tabs. Each runs on a background runspace and is
-    drained by a DispatcherTimer so the window stays responsive.
+    Scanners and live views for Burrow's tabs. Each scan runs on a background
+    runspace and is drained by a DispatcherTimer so the window stays responsive.
 
     The runspace dot-sources the same engine files the window uses, so a scan
     and a clean can never disagree about what a function does.
@@ -66,6 +66,7 @@ function Start-BackgroundJob {
     $timer.Add_Tick({ param($s, $e) Step-BackgroundJob $s.Tag })
     $script:Jobs[$Name].Handle = $ps.BeginInvoke()
     $timer.Start()
+    Update-Busy
     $true
 }
 
@@ -91,6 +92,7 @@ function Step-BackgroundJob {
             Write-BurrowLog "$Name scan FAILED: $($job.Failed)" 'ERROR' }
     foreach ($e in $job.PS.Streams.Error) { Write-BurrowLog "$Name scan error: $e" 'WARN' }
     $job.PS.Dispose(); $job.RS.Close()
+    Update-Busy
     & $job.OnDone $job
 }
 
@@ -104,6 +106,7 @@ function Stop-BackgroundJob {
     # to run in and can take the whole process down. The runspace is left to be
     # reclaimed when the window closes.
     try { [void]$job.PS.BeginStop($null, $null) } catch { }
+    Update-Busy
 }
 
 # Called when the window closes, so no runspace outlives it.
@@ -183,6 +186,7 @@ for ($i = 0; $i -lt $Targets.Count; $i++) {
         $row.Index = $r.Index; $row.Cat = $r.Cat; $row.Name = $r.Name
         $row.Bytes = $r.Bytes; $row.SizeText = Format-Size $r.Bytes
         $row.Note = if ($r.Admin -and -not $IsAdmin) { 'Needs Administrator - relaunch elevated' } else { $r.Note }
+        Set-RiskBadge $row $(if ($r.Admin -and -not $IsAdmin) { 'admin' } elseif ($r.Kind -eq 'Info') { 'manual' } else { $r.Risk })
         $row.Detail = Build-Detail $r
         $row.Add_PropertyChanged({ Update-Total })
         $Rows.Add($row)
@@ -222,6 +226,7 @@ Find-BuildArtifacts -Roots $Roots -Results $Sync.Results -Progress $Sync
         param($r)
         $row = New-Object BurrowUi.PurgeRow
         $row.Kind = $r.Kind; $row.Path = $r.Path; $row.Project = $r.Project
+        $row.Name = "$($r.Kind): $($r.Project)"
         $row.Bytes = $r.Bytes; $row.SizeText = Format-Size $r.Bytes
         $row.Days = $r.Days
         $row.Age = if ($r.Days -le 1) { 'today' } elseif ($r.Days -lt 60) { "$($r.Days) days ago" }
@@ -232,6 +237,9 @@ Find-BuildArtifacts -Roots $Roots -Results $Sync.Results -Progress $Sync
             "PROJECT`n  $($r.Project)",
             "PROOF THIS IS A REAL PROJECT`n  marker file: $(if($r.Marker){$r.Marker}else{'(none needed)'})",
             "  git: $(if ($r.GitChecked) { 'no tracked files inside' } else { 'not a repository, or git is not installed to check' })",
+            "  keys, wallets, .env: $(if ($null -eq $r.ScanComplete) { 'not looked for - a dependency folder, downloaded by definition' }
+                                     elseif ($r.ScanComplete) { "none among its $('{0:N0}' -f $r.Scanned) files" }
+                                     else { "none in the first $('{0:N0}' -f $r.Scanned) files" })",
             '', "IF YOU DELETE IT`n  $($r.Note)",
             '', "LAST TOUCHED`n  $($r.Last.ToString('yyyy-MM-dd')) ($($r.Days) days ago)"
         ) -join "`n"
@@ -247,7 +255,7 @@ Find-BuildArtifacts -Roots $Roots -Results $Sync.Results -Progress $Sync
         $prot = [int]$job.Sync.Protected
         $Status.Text = if ($job.Failed) { "Project scan failed: $($job.Failed)" }
                        else { "$($PRows.Count) artifact folders, $(Format-Size $tot) total. Largest first." +
-                              $(if ($prot) { "  $prot more hidden: Git tracks files inside them." } else { '' }) }
+                              $(if ($prot) { "  $prot more held back: Git tracks files inside, or they hold keys, wallets or .env files." } else { '' }) }
         $BtnPScan.IsEnabled = $true; $BtnPurge.IsEnabled = $true
         Write-BurrowLog "PURGE scan: $($PRows.Count) folders, $(Format-Size $tot)"
     }
@@ -260,7 +268,7 @@ Find-BuildArtifacts -Roots $Roots -Results $Sync.Results -Progress $Sync
 function Start-FileScan {
     if (Test-JobRunning 'files') { return }
     $FRows.Clear(); Update-Total
-    $min = switch ($CmbSize.SelectedIndex) { 0 { 100MB } 1 { 500MB } 2 { 1GB } 3 { 5GB } default { 500MB } }
+    $min = if ($RbSize0.IsChecked) { 100MB } elseif ($RbSize2.IsChecked) { 1GB } elseif ($RbSize3.IsChecked) { 5GB } else { 500MB }
 
     $started = Start-BackgroundJob -Name 'files' -IntervalMs 250 `
         -Vars @{ Roots = Get-FixedDriveRoot; White = $script:White; MinBytes = [int64]$min } -Script @'
@@ -449,4 +457,183 @@ Get-FolderUsage -Path $Target -Results $Sync.Results -Progress $Sync
         if ($script:ScreenshotPath -and $script:ShotExplore) { Request-Screenshot }
     }
     $Status.Text = "Measuring $Path ..."
+}
+
+# ============================================================ RISK LABEL ======
+# The small printed label on a row: text, background, ink.
+function Set-RiskBadge {
+    param($Row, [string]$Risk)
+    $b = switch ($Risk) {
+        'safe'      { 'SAFE', '#FF3349FF', '#FFF4EEDC' }
+        'slow'      { 'SLOW', '#FFF4EEDC', '#FF0A0A0B' }
+        'stutter'   { 'STUTTER', '#FFFF4FD8', '#FF0A0A0B' }
+        'caution'   { 'CAUTION', '#FFFF4FD8', '#FF0A0A0B' }
+        'manual'    { 'BY HAND', '#FF1F1F24', '#FFA8A293' }
+        'blocked'   { 'BLOCKED', '#FF1F1F24', '#FF6F6B62' }
+        'admin'     { 'ADMIN', '#FF1F1F24', '#FFA8A293' }
+        'recycle'   { 'RECYCLE BIN', '#FF3349FF', '#FFF4EEDC' }
+        'permanent' { 'PERMANENT', '#FFFF4FD8', '#FF0A0A0B' }
+        'restored'  { 'PUT BACK', '#FFF4EEDC', '#FF0A0A0B' }
+        default     { "$Risk".ToUpper(), '#FF1F1F24', '#FFA8A293' }
+    }
+    $Row.RiskText = $b[0]; $Row.RiskBg = $b[1]; $Row.RiskFg = $b[2]
+}
+
+# ================================================================ HEALTH ======
+<#
+    One background runspace takes a snapshot every two seconds while the Health
+    tab is showing (and Live is on), and sleeps otherwise. The window only reads
+    the latest snapshot - it never waits on WMI itself.
+#>
+$script:Health = $null
+$script:HealthScript = @'
+. (Join-Path $SrcDir 'Burrow.Core.ps1')
+. (Join-Path $SrcDir 'Burrow.Health.ps1')
+$lastDisk = [datetime]::MinValue
+while (-not $Sync.Stop) {
+    $Sync.Snap = Get-SystemSnapshot
+    $Sync.Once = $false
+    $Sync.Seq++
+    # Physical-disk health is slow to read and changes rarely.
+    if (((Get-Date) - $lastDisk).TotalSeconds -ge 60) { $Sync.Disks = @(Get-DiskHealth); $lastDisk = Get-Date; $Sync.Seq++ }
+    for ($i = 0; $i -lt 20 -and -not $Sync.Stop -and -not $Sync.Once; $i++) { Start-Sleep -Milliseconds 100 }
+    while ($Sync.Paused -and -not $Sync.Once -and -not $Sync.Stop) { Start-Sleep -Milliseconds 150 }
+}
+'@
+
+function Start-HealthMonitor {
+    if ($script:Health) { Set-HealthPaused; return }
+    $sync = [hashtable]::Synchronized(@{ Stop = $false; Paused = $false; Once = $false; Snap = $null; Disks = @(); Seq = 0 })
+    $rs = New-BgRunspace @{ Sync = $sync; SrcDir = $script:SrcDir }
+    $ps = [powershell]::Create(); $ps.Runspace = $rs
+    [void]$ps.AddScript($script:HealthScript)
+    $timer = New-Object System.Windows.Threading.DispatcherTimer
+    $timer.Interval = [TimeSpan]::FromMilliseconds(400)
+    $timer.Add_Tick({
+        $h = $script:Health
+        if (-not $h -or $h.Sync.Seq -eq $h.Shown) { return }
+        $h.Shown = $h.Sync.Seq
+        try { Update-HealthView } catch { Write-BurrowLog "health view failed: $_" 'WARN' }
+    })
+    $script:Health = @{ Sync = $sync; PS = $ps; RS = $rs; Timer = $timer; Shown = 0 }
+    $script:Health.Handle = $ps.BeginInvoke()
+    $timer.Start()
+    $Status.Text = 'Reading this machine...'
+}
+
+function Set-HealthPaused {
+    if (-not $script:Health) { return }
+    $script:Health.Sync.Paused = -not (($Tabs.SelectedItem -eq $TabHealth) -and [bool]$ChkLive.IsChecked)
+}
+
+function Request-HealthRefresh {
+    if (-not $script:Health) { Start-HealthMonitor; return }
+    $script:Health.Sync.Once = $true
+}
+
+function Stop-HealthMonitor {
+    if (-not $script:Health) { return }
+    $script:Health.Sync.Stop = $true
+    $script:Health.Timer.Stop()
+}
+
+function Format-Rate {
+    param([double]$Bps)
+    if ($Bps -lt 1KB) { return '0 KB/s' }
+    "$(Format-Size $Bps)/s"
+}
+
+function Format-Uptime {
+    param([TimeSpan]$T)
+    if ($T.TotalDays -ge 1) { '{0}d {1}h' -f [int][math]::Floor($T.TotalDays), $T.Hours }
+    else { '{0}h {1}m' -f $T.Hours, $T.Minutes }
+}
+
+function New-ListRow {
+    param([string]$Name, [string]$Value, [double]$Percent = 0, [string]$Bar = '#FFF4EEDC')
+    $r = New-Object BurrowUi.ListRow
+    $r.Name = $Name; $r.Value = $Value; $r.Percent = $Percent; $r.Bar = $Bar
+    $r
+}
+
+function Update-HealthView {
+    $s = $script:Health.Sync.Snap
+    if (-not $s) { return }
+    $disks = @($script:Health.Sync.Disks)
+    $score = Get-HealthScore $s $disks
+    $HScore.Text = "$($score.Score)"
+    $HScoreSub.Text = if ($score.Reasons) { $score.Reasons[0].ToUpper() } else { 'NOTHING NEEDS ATTENTION' }
+    $ScoreTile.ToolTip = if ($score.Reasons) { "WHAT COSTS POINTS`n" + (($score.Reasons | ForEach-Object { "  - $_" }) -join "`n") }
+                         else { 'Nothing costs points right now: room to spare on the system drive, healthy disks, memory and CPU not maxed out, restarted recently.' }
+
+    $HCpu.Text = '{0:N0}%' -f $s.CpuPct
+    $HCpuSub.Text = "$($s.Cores) LOGICAL CORES"
+    $HMem.Text = '{0:N0}%' -f $s.MemPct
+    $HMemSub.Text = "$(Format-Size $s.MemUsed) OF $(Format-Size $s.MemTotal)"
+    $HDisk.Text = Format-Rate ($s.DiskReadBps + $s.DiskWriteBps)
+    $HDiskSub.Text = "READ $(Format-Rate $s.DiskReadBps)  WRITE $(Format-Rate $s.DiskWriteBps)"
+    $HNet.Text = Format-Rate $s.NetDownBps
+    $HNetSub.Text = "DOWN  /  UP $(Format-Rate $s.NetUpBps)"
+    $HUp.Text = Format-Uptime $s.Uptime
+    $HUpSub.Text = 'SINCE ' + ((Get-Date) - $s.Uptime).ToString('dd MMM HH:mm', [Globalization.CultureInfo]::InvariantCulture).ToUpper()
+
+    $HDrives.ItemsSource = @(foreach ($d in $s.Drives) {
+        if (-not $d.Total) { continue }
+        $free = $d.Free / $d.Total
+        New-ListRow -Name ("{0}  {1}" -f $d.Name, $d.Label) -Value "$(Format-Size $d.Free) FREE / $(Format-Size $d.Total)" `
+            -Percent (100 * (1 - $free)) -Bar $(if ($free -lt 0.10) { '#FFFF4FD8' } else { '#FFF4EEDC' })
+    })
+    $HDiskHealth.Text = (@($disks | ForEach-Object {
+        $extra = @()
+        if ($null -ne $_.Wear) { $extra += "$($_.Wear)% worn" }
+        if ($_.TempC) { $extra += "$($_.TempC) C" }
+        "{0}: {1}{2}" -f $_.Name, $_.Health, $(if ($extra) { ', ' + ($extra -join ', ') } else { '' })
+    })) -join "`n"
+    $w = @($s.TopWriters | ForEach-Object { New-ListRow $_.Name (Format-Rate $_.Value) })
+    $HWriters.ItemsSource = if ($w) { $w } else { @(New-ListRow 'nothing is writing' '-') }
+    $HMemTop.ItemsSource = @($s.TopMemory | ForEach-Object { New-ListRow $_.Name (Format-Size $_.Value) })
+    if ($Tabs.SelectedItem -eq $TabHealth -and -not (Test-JobRunning 'maint')) {
+        $Status.Text = "Health $($score.Score)/100 - read at $($s.Taken.ToString('HH:mm:ss'))$(if (-not $ChkLive.IsChecked) { ' (live updates paused)' })"
+    }
+}
+
+# =============================================================== HISTORY ======
+$script:RunNames = @{ 'clean' = 'Clean'; 'explore' = 'Explore'; 'purge' = 'Purge'; 'files' = 'Big files'
+                      'leftovers' = 'Leftovers'; 'cli-clean' = 'Clean (command line)' }
+
+function Update-History {
+    $HRows.Clear()
+    $runs = @(Get-BurrowRun)
+    foreach ($r in $runs) {
+        $row = New-Object BurrowUi.HistoryRow
+        $row.Id = $r.Id
+        $started = [datetime]$r.Started
+        $row.When = $started.ToString('yyyy-MM-dd  HH:mm')
+        $row.Action = if ($script:RunNames[$r.Tab]) { $script:RunNames[$r.Tab] } else { "$($r.Tab)" }
+        $row.Items = [int]$r.Items; $row.ItemsText = '{0:N0}' -f $row.Items
+        $row.Bytes = [int64]$r.Bytes; $row.SizeText = Format-Size $row.Bytes
+        $row.Restorable = ($r.Mode -eq 'recycle' -and -not $r.Restored -and $row.Items -gt 0)
+        Set-RiskBadge $row $(if ($r.Restored) { 'restored' } elseif ($r.Mode -eq 'recycle') { 'recycle' } else { 'permanent' })
+        $row.Status = if ($r.Restored) { 'put back where it came from' }
+                      elseif ($r.Mode -ne 'recycle') { 'deleted permanently - cannot be undone' }
+                      elseif ($row.Items -eq 0) { 'nothing was removed' }
+                      else { 'can be put back while it is still in the Recycle Bin' }
+        $targets = @($r.Targets | Where-Object { $_ })
+        $lines = @("$($row.Action)   -   $($row.SizeText) in $($row.ItemsText) item(s)",
+                   "run $($r.Id), $($started.ToString('yyyy-MM-dd HH:mm:ss'))", '', 'WHAT IT COVERED')
+        $lines += @($targets | Select-Object -First 10 | ForEach-Object { "  $_" })
+        if ($targets.Count -gt 10) { $lines += "  ... and $($targets.Count - 10) more" }
+        $lines += @('', 'JOURNAL - every item removed, one per line (double-click the row to open it)',
+                    "  $(Join-Path (Get-JournalDir) "$($r.Id).txt")", '')
+        $lines += if ($row.Restorable) { 'Putting it back moves every item from the Recycle Bin to where it was, and never overwrites anything that exists there now.' }
+                  elseif ($r.Restored) { 'Already put back.' }
+                  else { 'Deleted permanently, so there is nothing to put back.' }
+        $row.Detail = $lines -join "`n"
+        $HRows.Add($row)
+    }
+    $total = [int64](($runs | Measure-Object Bytes -Sum).Sum)
+    $open = @($HRows | Where-Object Restorable).Count
+    $HistSummary.Text = if ($runs) { "{0} removed in {1} run(s). {2} can still be put back: click one, then PUT THIS RUN BACK." -f (Format-Size $total), $runs.Count, $open }
+                        else { 'No runs yet. Everything Burrow removes is recorded here, and Recycle Bin runs can be undone.' }
+    if ($Tabs.SelectedItem -eq $TabHistory) { $Status.Text = "History: $($runs.Count) run(s), recorded in $(Get-JournalDir)" }
 }

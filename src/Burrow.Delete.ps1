@@ -55,6 +55,7 @@ function Get-DeletePlan {
     param([string]$Root, [bool]$Fresh, [datetime]$Cutoff)
 
     $plan = [pscustomobject]@{
+        Root       = "$Root".TrimEnd('\')
         Files      = New-Object System.Collections.Generic.List[string]
         Dirs       = New-Object System.Collections.Generic.List[string]
         Collapse   = New-Object System.Collections.Generic.List[string]
@@ -140,6 +141,8 @@ function Invoke-DeletePlan {
     $res = [pscustomobject]@{
         Locked   = 0
         LongPath = 0
+        TooBig   = 0
+        NoBin    = $null
         Failed   = New-Object System.Collections.Generic.List[string]
     }
 
@@ -158,6 +161,33 @@ function Invoke-DeletePlan {
     if ($items.Count -eq 0) { return $res }
 
     if ($Recycle) {
+        # The Recycle Bin promise. A drive without a bin, or an item bigger than
+        # the bin, would be deleted permanently by the shell without a word.
+        $policy = Get-RecycleBinPolicy $(if ($Plan.Root) { $Plan.Root } else { $items[0] })
+        if (-not $policy.Enabled) {
+            $res.NoBin = $policy.Why
+            Add-BinRefusal $Plan.Root $policy.Why
+            return $res
+        }
+        if ($Plan.Bytes -gt $policy.MaxBytes) {
+            # Something in here might not fit. Any collapsed folder too big for the
+            # bin is broken into its files, and any single file too big is refused.
+            $fits = New-Object System.Collections.Generic.List[string]
+            foreach ($d in $Plan.Collapse) {
+                if ((Get-TreeBytes $d) -le $policy.MaxBytes) { [void]$fits.Add($d); continue }
+                foreach ($f in [IO.Directory]::EnumerateFiles((ConvertTo-ExtendedPath $d), '*', 'AllDirectories')) {
+                    [void]$loose.Add(($f -replace '^\\\\\?\\', ''))
+                }
+            }
+            $items = New-Object System.Collections.Generic.List[string]
+            $items.AddRange($fits)
+            foreach ($f in $loose) {
+                $len = [int64]0
+                try { $len = ([IO.FileInfo]::new((ConvertTo-ExtendedPath $f))).Length } catch { }
+                $why = Test-RecycleRefusal $len $policy
+                if ($why) { $res.TooBig++; Add-BinRefusal $f $why } else { [void]$items.Add($f) }
+            }
+        }
         $ok = New-Object System.Collections.Generic.List[string]
         foreach ($f in $items) {
             if ($f.Length -gt $script:MaxShellPath) { $res.LongPath++ } else { [void]$ok.Add($f) }
@@ -165,29 +195,28 @@ function Invoke-DeletePlan {
         $chunk = 500
         for ($i = 0; $i -lt $ok.Count; $i += $chunk) {
             $slice = $ok.GetRange($i, [math]::Min($chunk, $ok.Count - $i)).ToArray()
-            if ([Burrow.Recycler]::Recycle($slice) -eq 0) { continue }
+            if ([Burrow.Recycler]::Recycle($slice) -eq 0) { Add-RunItem $slice; continue }
             # The chunk refused as a whole. Retry singly so one bad item costs one
             # item, and so the log can name it rather than shrugging.
             foreach ($one in $slice) {
-                if ([Burrow.Recycler]::Recycle(@($one)) -eq 0) { continue }
+                if ([Burrow.Recycler]::Recycle(@($one)) -eq 0) { Add-RunItem @($one); continue }
                 try { [IO.File]::SetAttributes((ConvertTo-ExtendedPath $one), [IO.FileAttributes]::Normal) } catch { }
-                if ([Burrow.Recycler]::Recycle(@($one)) -ne 0) {
-                    $res.Locked++
-                    if ($res.Failed.Count -lt 20) { [void]$res.Failed.Add($one) }
-                }
+                if ([Burrow.Recycler]::Recycle(@($one)) -eq 0) { Add-RunItem @($one); continue }
+                $res.Locked++
+                if ($res.Failed.Count -lt 20) { [void]$res.Failed.Add($one) }
             }
         }
     } else {
         foreach ($d in $Plan.Collapse) {
             $x = ConvertTo-ExtendedPath $d
-            try { [IO.Directory]::Delete($x, $true) }
+            try { [IO.Directory]::Delete($x, $true); Add-RunItem @($d) }
             catch { $res.Locked++; if ($res.Failed.Count -lt 20) { [void]$res.Failed.Add($d) } }
         }
         foreach ($f in $loose) {
             $x = ConvertTo-ExtendedPath $f
-            try { [IO.File]::Delete($x) }
+            try { [IO.File]::Delete($x); Add-RunItem @($f) }
             catch {
-                try { [IO.File]::SetAttributes($x, [IO.FileAttributes]::Normal); [IO.File]::Delete($x) }
+                try { [IO.File]::SetAttributes($x, [IO.FileAttributes]::Normal); [IO.File]::Delete($x); Add-RunItem @($f) }
                 catch {
                     $res.Locked++
                     if ($res.Failed.Count -lt 20) { [void]$res.Failed.Add($f) }
@@ -221,7 +250,7 @@ function Clear-TreeContents {
     $plan = Get-DeletePlan -Root $Path -Fresh $Fresh -Cutoff $Cutoff
     if ($plan.Files.Count -eq 0 -and $plan.KeptFresh -eq 0) {
         return [pscustomobject]@{ Attempted=0; Bytes=0; KeptFresh=0; KeptBytes=0
-                                  Locked=0; LongPath=0; Folders=0; Failed=@() }
+                                  Locked=0; LongPath=0; TooBig=0; NoBin=$null; Folders=0; Failed=@() }
     }
     $r = Invoke-DeletePlan -Plan $plan -Recycle $Recycle
     [pscustomobject]@{
@@ -231,9 +260,28 @@ function Clear-TreeContents {
         KeptBytes = $plan.KeptBytes
         Locked    = $r.Locked
         LongPath  = $r.LongPath
+        TooBig    = $r.TooBig
+        NoBin     = $r.NoBin
         Folders   = $plan.Collapse.Count
         Failed    = $r.Failed
     }
+}
+
+# ================================================= RECYCLE BIN REFUSALS =====
+# Everything the bin could not take during the current action, so the action
+# can say exactly what stayed behind and why instead of a bare count.
+$script:BinRefusals = New-Object System.Collections.Generic.List[object]
+function Add-BinRefusal {
+    param([string]$Path, [string]$Why)
+    $script:BinRefusals.Add([pscustomobject]@{ Path = $Path; Why = $Why })
+    Write-BurrowLog "    NOT RECYCLED $Path - $Why" 'WARN'
+}
+function Reset-BinRefusal { $script:BinRefusals.Clear() }
+
+# The run journal lives in Burrow.Journal.ps1; without it (the tests load this
+# file alone) recording what was removed is simply skipped.
+if (-not (Get-Command Add-RunItem -ErrorAction SilentlyContinue)) {
+    function Add-RunItem { param([string[]]$Paths) }
 }
 
 <#
@@ -246,22 +294,29 @@ function Clear-TreeContents {
     with a single-item retry, so one bad path costs one path and the log can name it.
 #>
 function Remove-Batch {
-    param([string[]]$Paths, [bool]$UseRecycle, [ref]$Locked)
+    param([string[]]$Paths, [bool]$UseRecycle, [ref]$Locked, [hashtable]$Sizes)
     if (-not $Paths -or $Paths.Count -eq 0) { return $true }
     if ($UseRecycle) {
-        $ok = @($Paths | Where-Object { $_.Length -le $script:MaxShellPath })
-        foreach ($tooLong in @($Paths | Where-Object { $_.Length -gt $script:MaxShellPath })) {
-            $Locked.Value++
-            Write-BurrowLog "    TOO LONG for the Recycle Bin: $tooLong" 'WARN'
+        $ok = New-Object System.Collections.Generic.List[string]
+        foreach ($p in $Paths) {
+            if ($p.Length -gt $script:MaxShellPath) {
+                $Locked.Value++; Add-BinRefusal $p 'path too long for the Recycle Bin'; continue
+            }
+            # Never let the shell decide an item is "too big to recycle": with the
+            # no-confirmation flag it deletes it permanently instead.
+            $bytes = if ($Sizes -and $Sizes.ContainsKey($p)) { [int64]$Sizes[$p] } else { Get-TreeBytes $p }
+            $why = Test-RecycleRefusal $bytes (Get-RecycleBinPolicy $p)
+            if ($why) { $Locked.Value++; Add-BinRefusal $p $why; continue }
+            [void]$ok.Add($p)
         }
         $chunk = 500
         for ($i = 0; $i -lt $ok.Count; $i += $chunk) {
-            $slice = @($ok[$i..([math]::Min($i + $chunk - 1, $ok.Count - 1))])
-            if ([Burrow.Recycler]::Recycle($slice) -eq 0) { continue }
+            $slice = $ok.GetRange($i, [math]::Min($chunk, $ok.Count - $i)).ToArray()
+            if ([Burrow.Recycler]::Recycle($slice) -eq 0) { Add-RunItem $slice; continue }
             foreach ($one in $slice) {
-                if ([Burrow.Recycler]::Recycle(@($one)) -eq 0) { continue }
+                if ([Burrow.Recycler]::Recycle(@($one)) -eq 0) { Add-RunItem @($one); continue }
                 try { [IO.File]::SetAttributes((ConvertTo-ExtendedPath $one), [IO.FileAttributes]::Normal) } catch { }
-                if ([Burrow.Recycler]::Recycle(@($one)) -eq 0) { continue }
+                if ([Burrow.Recycler]::Recycle(@($one)) -eq 0) { Add-RunItem @($one); continue }
                 # It must NOT fall through to a permanent delete - the user asked
                 # for undoable, so anything the bin refuses simply stays.
                 $Locked.Value++
@@ -275,6 +330,7 @@ function Remove-Batch {
             $x = ConvertTo-ExtendedPath $p
             if ([IO.Directory]::Exists($x)) { [IO.Directory]::Delete($x, $true) }
             else { [IO.File]::Delete($x) }
+            Add-RunItem @($p)
         }
         catch { $Locked.Value++; Write-BurrowLog "    LOCKED $(Split-Path $p -Leaf) - $($_.Exception.Message)" 'WARN' }
     }
@@ -292,26 +348,33 @@ function Remove-Batch {
 function Remove-TargetItem {
     param([string]$Path, [bool]$Fresh, [datetime]$Cutoff, [bool]$Recycle)
 
-    $res = [pscustomobject]@{ Locked = 0; LongPath = 0; KeptFresh = 0; Whole = $false; Failed = @() }
+    $res = [pscustomobject]@{ Locked = 0; LongPath = 0; TooBig = 0; KeptFresh = 0; Whole = $false; Failed = @() }
     if (-not (Test-Path -LiteralPath $Path)) { return $res }
 
     if (-not [IO.Directory]::Exists($Path)) {
         $locked = 0
         [void](Remove-Batch @($Path) $Recycle ([ref]$locked))
-        $res.Locked = $locked; $res.Whole = $true
+        $res.Locked = $locked; $res.Whole = ($locked -eq 0)
         return $res
     }
 
     $plan = Get-DeletePlan -Root $Path -Fresh $Fresh -Cutoff $Cutoff
     if ($plan.KeptFresh -eq 0 -and $plan.Unreadable -eq 0) {
         if ($Recycle -and $Path.Length -gt $script:MaxShellPath) { $res.LongPath = 1; return $res }
+        if ($Recycle -and (Test-RecycleRefusal $plan.Bytes (Get-RecycleBinPolicy $Path))) {
+            # Too big to go as one unit: fall through and go file by file, so
+            # whatever does fit is still recycled and nothing goes permanently.
+            $r = Invoke-DeletePlan -Plan $plan -Recycle $Recycle
+            $res.Locked = $r.Locked; $res.LongPath = $r.LongPath; $res.TooBig = $r.TooBig; $res.Failed = $r.Failed
+            return $res
+        }
         $locked = 0
-        [void](Remove-Batch @($Path) $Recycle ([ref]$locked))
-        $res.Locked = $locked; $res.Whole = $true
+        [void](Remove-Batch @($Path) $Recycle ([ref]$locked) @{ $Path = $plan.Bytes })
+        $res.Locked = $locked; $res.Whole = ($locked -eq 0)
         return $res
     }
 
     $r = Invoke-DeletePlan -Plan $plan -Recycle $Recycle
-    $res.Locked = $r.Locked; $res.LongPath = $r.LongPath; $res.KeptFresh = $plan.KeptFresh; $res.Failed = $r.Failed
+    $res.Locked = $r.Locked; $res.LongPath = $r.LongPath; $res.TooBig = $r.TooBig; $res.KeptFresh = $plan.KeptFresh; $res.Failed = $r.Failed
     $res
 }

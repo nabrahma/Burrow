@@ -73,3 +73,22 @@ Describe 'Find-BigFiles' {
         $res[0].Bytes | Should -Be (2MB)
     }
 }
+
+Describe 'Purge protects what was left in build output' {
+    It 'never offers a build folder holding a key, or one holding a whole repository' {
+        $root = Join-Path $TestDrive 'protect'
+        New-TestFile "$root\app\package.json" | Out-Null
+        New-TestFile "$root\app\build\bundle.js" 2MB | Out-Null
+        New-TestFile "$root\app\build\release.jks" | Out-Null          # signing keystore
+        New-TestFile "$root\lib\package.json" | Out-Null
+        New-TestFile "$root\lib\dist\big.bin" 2MB | Out-Null
+        New-TestFile "$root\lib\dist\vendor\.git\HEAD" | Out-Null      # a repository inside dist
+        New-TestFile "$root\ok\package.json" | Out-Null
+        New-TestFile "$root\ok\dist\big.bin" 2MB | Out-Null
+        $found = New-Object System.Collections.ArrayList
+        $progress = @{}
+        Find-BuildArtifacts -Roots @($root) -Results $found -Progress $progress -MinBytes 1MB
+        $found.Path | Should -Be @("$root\ok\dist")
+        $progress.Protected | Should -Be 2
+    }
+}

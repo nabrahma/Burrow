@@ -60,6 +60,11 @@ $script:PruneAlways = @('node_modules','.venv','venv','site-packages','__pycache
 # Artifacts smaller than this are noise, not disk space.
 $script:MinArtifactBytes = 1MB
 
+# Dependency folders: always rebuilt from a lockfile, and full of packages that
+# ship test certificates - scanning them for keys would cry wolf every time.
+$script:NoContentScan = @('node_modules', '.venv', 'venv', '__pycache__', '.pytest_cache', '.mypy_cache',
+                          '.ruff_cache', '.gradle', '.dart_tool', '.parcel-cache', '.turbo')
+
 # A rule fires only when its marker exists in the PARENT directory. That is what
 # separates a generated "build" folder from a hand-written one.
 function Test-ArtifactMarker {
@@ -147,6 +152,17 @@ function Find-BuildArtifacts {
                     $Progress.Protected = 1 + [int]$Progress.Protected
                     return $true
                 }
+                # Build output is where people drop things they should not: a
+                # signing keystore in build/, a .env in dist/, a whole repository
+                # cloned into out/. Any of those and the folder is not offered.
+                $scan = $null
+                if ($b -ge $MinBytes -and $script:NoContentScan -notcontains $leaf) {
+                    $scan = Find-SensitiveContent -Path $dir -MaxEntries 20000 -MaxHits 1
+                    if ($scan.Hits.Count) {
+                        $Progress.Protected = 1 + [int]$Progress.Protected
+                        return $true
+                    }
+                }
                 if ($b -ge $MinBytes) {
                     $t1 = [System.IO.Directory]::GetLastWriteTime($dir)
                     $t2 = $t1
@@ -159,7 +175,9 @@ function Find-BuildArtifacts {
                         Kind = $rule.Kind; Path = $dir; Project = $parent; Bytes = $b
                         Days = [int]($now - $newest).TotalDays
                         Last = $newest; Note = $rule.Note; Marker = $rule.Marker
-                        GitChecked = ($null -ne $tracked) })
+                        GitChecked = ($null -ne $tracked)
+                        Scanned = $(if ($scan) { $scan.Scanned } else { 0 })
+                        ScanComplete = $(if ($scan) { -not $scan.Truncated } else { $null }) })
                 }
                 return $true    # never descend into an artifact folder
             }

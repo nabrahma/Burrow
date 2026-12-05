@@ -6,6 +6,69 @@ All notable changes to Burrow are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-05
+
+A safety release, a new look, and the two tabs Mole users asked for.
+
+### Added
+- **A critical-location guard.** Burrow now refuses, whatever is ticked and in
+  every tab, the places whose loss cannot be undone by a re-download: SSH, GPG,
+  cloud and Git credentials, Windows' own credential and certificate stores,
+  password managers (KeePass, 1Password, Bitwarden), crypto wallets and the
+  extension storage inside browser profiles where MetaMask and others keep
+  their vaults, mail
+  stores, game saves, WSL / Docker / Hyper-V / VirtualBox disks, registry
+  hives, fonts, the search index and Prefetch, and Windows' system folders.
+  Browser profiles and cloud-sync roots are protected as a whole while their
+  caches stay cleanable.
+- **A second check before anything is removed.** Explore, Big files and
+  Leftovers look inside what you ticked for private keys, `.env` files, wallet
+  and vault files, signing keystores, mailboxes, virtual disks and Git, SVN or
+  Mercurial repositories, and for folders that sync to OneDrive, Dropbox,
+  Google Drive, iCloud, Box or MEGA. Those are left out unless you type DELETE.
+  Purge runs the same check during its scan, and never offers such a folder.
+- **Dry run.** A switch in the window and `-DryRun` on the command line: every
+  decision a real run takes - same guard, same 24h rule, same refusals - and
+  nothing deleted.
+- **History and Undo.** Every run is journaled. The new History tab lists them,
+  and puts a Recycle Bin run back where it came from - never overwriting
+  anything that exists there now. `-History` and `-Restore <id>|last` do the
+  same from the command line.
+- **Health tab**: a 0-100 score with the reasons, CPU, memory, disk and network
+  activity, drives, disk health (and wear, as Administrator), the processes
+  writing to disk and using memory right now, refreshed every two seconds.
+- **Maintenance**: flush DNS, refresh the icon cache, re-TRIM SSDs, check disk
+  health, Windows component cleanup and restarting Explorer - each explained,
+  previewed and confirmed. Burrow deliberately offers no RAM "booster", registry
+  "cleaner" or Prefetch wiping: each of those makes Windows slower.
+- **Unattended clean**: `-Clean` cleans every target rated safe, Recycle Bin
+  and 24h guard on. It asks first unless `-Yes`, and refuses in a session where
+  it cannot ask. `-Json` for scripts.
+- An UNDO and an EMPTY RECYCLE BIN button at the end of every run.
+
+### Changed
+- **New look.** The window is a cobalt postage stamp on black - perforated
+  edges, a halftone print, black ink, a cream version badge and a postmark that
+  counts what is ticked - and the stamp turns magenta when Burrow runs as
+  Administrator. New halftone logo and icons.
+- Every confirmation is drawn inside the window instead of a message box, with
+  Cancel as the default button. Deleting permanently now asks you to type
+  DELETE.
+- Safety switches (Recycle Bin, 24h guard, Dry run) moved to one bar that
+  applies to every tab, and they turn magenta when a protection is off.
+- Explore picks drives with one click; Big files picks its size the same way.
+- Big files and Purge drop deleted rows instead of rescanning every drive.
+- Apps scans on first visit.
+
+### Fixed
+- Windows permanently deletes, without asking, anything too big for its
+  Recycle Bin or on a drive without one. Burrow now checks the bin's size and
+  policy first and leaves such items in place, naming each one, instead of
+  letting them be deleted for good.
+- A clean that included the Recycle Bin target could empty the bin after
+  recycling the other targets, making the whole run permanent. The bin is now
+  always emptied first.
+
 ## [1.0.0] - 2026-12-05
 
 First public release.

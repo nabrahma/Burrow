@@ -88,8 +88,22 @@ These are not style preferences. A pull request that breaks one will not be merg
 - **Never follow a reparse point** (junction or symlink) into or out of a target.
 - **Never claim more than was removed.** Re-measure after deleting, and report
   "moved to the Recycle Bin" separately from "free space went up".
-- **Nothing outside a `Confirm-Delete` dialog deletes anything** in the window.
-  `-Report` must stay read-only.
+- **Nothing deletes without asking first.** In the window every removal goes
+  through `Confirm-Removal` (or `Invoke-PathRemoval`, which calls it), and the
+  default button of every dialog that removes something is the one that does
+  not. Permanent deletes ask for DELETE to be typed. `-Report` stays read-only.
+- **The critical-location guard has no override.** `Burrow.Guard.ps1` lists
+  what is never deleted; `Assert-SafePath` refuses it. Add to that list freely;
+  never add a way around it.
+- **Look before deleting what the user pointed at.** Explore, Big files and
+  Leftovers run `Find-SensitiveContent` and the cloud-sync check, and leave
+  flagged items out unless DELETE is typed.
+- **Dry run takes the same decisions.** Same plans, same guard, same refusals -
+  it only stops before executing them.
+- **Journal what you remove.** Anything the engine deletes goes through
+  `Add-RunItem`, so History can show it and Undo can put it back.
+- **Never let Windows decide.** Check `Get-RecycleBinPolicy` before recycling:
+  the shell permanently deletes what its bin cannot hold, without asking.
 - **Tests use `$TestDrive` only.** No test may touch a real user location.
 
 ## Code style
@@ -103,8 +117,8 @@ These are not style preferences. A pull request that breaks one will not be merg
 - Comments explain **why**, especially the scar tissue: when code looks more
   careful than it needs to be, the comment above it says what went wrong
   without it. Keep those.
-- Engine files (`Core`, `Targets`, `Delete`, `Walk`, `Explore`, `Drivers`,
-  `Apps`) must not touch WPF. They are loaded by background runspaces and by
+- Engine files (`Core`, `Guard`, `Targets`, `Delete`, `Journal`, `Clean`,
+  `Walk`, `Explore`, `Drivers`, `Apps`, `Health`) must not touch WPF. They are loaded by background runspaces and by
   the tests.
 
 ## Regenerating assets
@@ -115,10 +129,14 @@ powershell -ExecutionPolicy Bypass -File .\tools\Export-TargetDocs.ps1   # docs\
 powershell -ExecutionPolicy Bypass -File .\src\Burrow.ps1 -Screenshot .\docs\screenshot.png -ScreenshotSelectSafe
 powershell -ExecutionPolicy Bypass -File .\src\Burrow.ps1 -Screenshot .\docs\hover.png -ScreenshotSelectSafe -ScreenshotHover "npm cache"
 powershell -ExecutionPolicy Bypass -File .\src\Burrow.ps1 -Screenshot .\docs\explore.png -ScreenshotExplore C:\
+powershell -ExecutionPolicy Bypass -File .\src\Burrow.ps1 -Screenshot .\docs\health.png -ScreenshotTab health
+powershell -ExecutionPolicy Bypass -File .\src\Burrow.ps1 -Screenshot .\docs\confirm.png -ScreenshotSelectSafe -ScreenshotConfirm
 powershell -ExecutionPolicy Bypass -File .\tools\Make-SocialPreview.ps1     # docs\social-preview.png
 ```
 
 Screenshots show the machine they are taken on - check them before committing.
+`-ScreenshotConfirm` captures the real confirmation and then answers Cancel, so
+it never deletes anything.
 
 ## Releasing
 
@@ -140,10 +158,10 @@ Screenshots show the machine they are taken on - check them before committing.
 Ideas that would make Burrow better, roughly in order. Open an issue before
 starting a big one.
 
-- Dry-run for every action in the window, not only `-Report`.
-- An unattended `-Clean safe` mode for Task Scheduler, with the same guards.
-- Ship the WinSxS cleanup as a target in the Admin window, with progress.
-- A system-status panel (disk activity, top writers) to catch what is filling the drive live.
+- Schedule `-Clean` from the window (a Task Scheduler entry, shown and removable).
+- A duplicate-file finder: hash-verified, Recycle Bin only, never inside the guard.
+- Startup apps: list what runs at sign-in and switch it off (never delete it).
+- Show WinSxS cleanup progress inside the Admin window.
 - Per-target whitelist entries (keep the pnpm store, clean everything else).
 - Localised `pnputil` parsing, so superseded drivers are found on non-English Windows.
 

@@ -10,7 +10,20 @@ $script:SrcDir   = Join-Path $RepoRoot 'src'
 . (Join-Path $SrcDir 'Burrow.Walk.ps1')
 . (Join-Path $SrcDir 'Burrow.Apps.ps1')
 . (Join-Path $SrcDir 'Burrow.Delete.ps1')
+. (Join-Path $SrcDir 'Burrow.Journal.ps1')
 . (Join-Path $SrcDir 'Burrow.Explore.ps1')
+. (Join-Path $SrcDir 'Burrow.Clean.ps1')
+. (Join-Path $SrcDir 'Burrow.Health.ps1')
+
+# A drive policy with no Recycle Bin, so tests can prove nothing is ever
+# deleted permanently in Recycle Bin mode - without touching the real bin.
+function Set-FakeBinPolicy {
+    param([bool]$Enabled, [int64]$MaxBytes = 0)
+    $d = $env:TEMP.Substring(0, 2).ToUpper()
+    $script:BinPolicyCache[$d] = [pscustomobject]@{ Drive = $d; Enabled = $Enabled; MaxBytes = $MaxBytes
+                                                    Why = $(if ($Enabled) { '' } else { 'test: this drive has no Recycle Bin' }) }
+}
+function Clear-FakeBinPolicy { $script:BinPolicyCache.Clear() }
 
 # Format-Size uses the current culture; pin it so expectations are stable.
 [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo('en-US')
