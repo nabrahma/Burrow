@@ -26,8 +26,10 @@ from your real ones.
 ## Before you open a pull request
 
 ```powershell
-Invoke-Pester .\tests                                          # PowerShell 7
-powershell -NoProfile -Command "Invoke-Pester .\tests"         # Windows PowerShell 5.1
+# Exactly what CI runs: the tests plus a smoke test of the headless reports
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\Invoke-CI.ps1   # Windows PowerShell 5.1
+pwsh -NoProfile -File .\tests\Invoke-CI.ps1                                 # PowerShell 7
+
 Invoke-ScriptAnalyzer -Path .\src -Recurse -Settings .\PSScriptAnalyzerSettings.psd1
 ```
 

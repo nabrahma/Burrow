@@ -26,41 +26,26 @@ jobs:
           if ($found) { throw "$(@($found).Count) analyzer finding(s)" }
 
   test:
-    name: Pester (${{ matrix.shell }})
+    name: Tests (${{ matrix.name }})
     runs-on: windows-latest
     strategy:
       fail-fast: false
       matrix:
-        # powershell = Windows PowerShell 5.1, which the launchers use.
-        shell: [powershell, pwsh]
+        include:
+          # Windows PowerShell 5.1 is what the launchers use, so it matters most.
+          - name: Windows PowerShell 5.1
+            exe: powershell
+          - name: PowerShell 7
+            exe: pwsh
     steps:
       - uses: actions/checkout@v4
-      - name: Install Pester 5
-        shell: ${{ matrix.shell }}
-        run: Install-Module Pester -MinimumVersion 5.5.0 -Scope CurrentUser -Force -SkipPublisherCheck
-      - name: Run tests
-        shell: ${{ matrix.shell }}
-        run: |
-          Import-Module Pester -MinimumVersion 5.5.0
-          $c = New-PesterConfiguration
-          $c.Run.Path = './tests'
-          $c.Run.Exit = $true
-          $c.Output.Verbosity = 'Detailed'
-          $c.TestResult.Enabled = $true
-          $c.TestResult.OutputPath = 'testResults.xml'
-          Invoke-Pester -Configuration $c
-      - name: Headless report smoke test
-        shell: ${{ matrix.shell }}
-        run: |
-          $json = & ./src/Burrow.ps1 -Report -Json | Out-String
-          $r = $json | ConvertFrom-Json
-          if (-not $r.version) { throw 'report has no version' }
-          "Report OK: $(@($r.targets).Count) targets with data on $($r.drive.name)"
-          $u = & ./src/Burrow.ps1 -Report -Path $env:TEMP -Json | Out-String | ConvertFrom-Json
-          if ($u.path -ne [IO.Path]::GetFullPath($env:TEMP)) { throw 'usage report path mismatch' }
+      - name: Pester and report smoke test
+        shell: pwsh
+        run: ${{ matrix.exe }} -NoProfile -ExecutionPolicy Bypass -File ./tests/Invoke-CI.ps1
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: test-results-${{ matrix.shell }}
+          name: test-results-${{ matrix.exe }}
           path: testResults.xml
+          if-no-files-found: ignore
