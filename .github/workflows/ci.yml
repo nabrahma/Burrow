@@ -14,7 +14,7 @@ jobs:
     name: PSScriptAnalyzer
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Analyze
         shell: pwsh
         run: |
@@ -38,13 +38,13 @@ jobs:
           - name: PowerShell 7
             exe: pwsh
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Pester and report smoke test
         shell: pwsh
         run: ${{ matrix.exe }} -NoProfile -ExecutionPolicy Bypass -File ./tests/Invoke-CI.ps1
       - name: Upload test results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: test-results-${{ matrix.exe }}
           path: testResults.xml
