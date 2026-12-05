@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: PSScriptAnalyzer
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Analyze
+        shell: pwsh
+        run: |
+          Install-Module PSScriptAnalyzer -Scope CurrentUser -Force
+          $found = foreach ($p in 'src', 'tools', 'tests') {
+            Invoke-ScriptAnalyzer -Path $p -Recurse -Settings ./PSScriptAnalyzerSettings.psd1
+          }
+          $found | Format-Table RuleName, Severity, ScriptName, Line, Message -AutoSize -Wrap
+          if ($found) { throw "$(@($found).Count) analyzer finding(s)" }
+
+  test:
+    name: Pester (${{ matrix.shell }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # powershell = Windows PowerShell 5.1, which the launchers use.
+        shell: [powershell, pwsh]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Pester 5
+        shell: ${{ matrix.shell }}
+        run: Install-Module Pester -MinimumVersion 5.5.0 -Scope CurrentUser -Force -SkipPublisherCheck
+      - name: Run tests
+        shell: ${{ matrix.shell }}
+        run: |
+          Import-Module Pester -MinimumVersion 5.5.0
+          $c = New-PesterConfiguration
+          $c.Run.Path = './tests'
+          $c.Run.Exit = $true
+          $c.Output.Verbosity = 'Detailed'
+          $c.TestResult.Enabled = $true
+          $c.TestResult.OutputPath = 'testResults.xml'
+          Invoke-Pester -Configuration $c
+      - name: Headless report smoke test
+        shell: ${{ matrix.shell }}
+        run: |
+          $json = & ./src/Burrow.ps1 -Report -Json | Out-String
+          $r = $json | ConvertFrom-Json
+          if (-not $r.version) { throw 'report has no version' }
+          "Report OK: $(@($r.targets).Count) targets with data on $($r.drive.name)"
+          $u = & ./src/Burrow.ps1 -Report -Path $env:TEMP -Json | Out-String | ConvertFrom-Json
+          if ($u.path -ne [IO.Path]::GetFullPath($env:TEMP)) { throw 'usage report path mismatch' }
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-${{ matrix.shell }}
+          path: testResults.xml

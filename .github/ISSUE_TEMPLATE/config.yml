@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Burrow deleted something it should not have
+    url: https://github.com/nabrahma/burrow/security/advisories/new
+    about: Please report this privately so it can be fixed before it is public.

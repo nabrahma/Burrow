@@ -1,0 +1,25 @@
+* text=auto
+
+# Windows scripts: CRLF in the working tree whatever the contributor's git
+# settings. cmd.exe mis-parses batch files with bare LF line endings.
+*.ps1   text eol=crlf
+*.psd1  text eol=crlf
+*.psm1  text eol=crlf
+*.cmd   text eol=crlf
+*.bat   text eol=crlf
+*.xaml  text eol=crlf
+
+*.md    text
+*.yml   text
+
+*.ico   binary
+*.png   binary
+
+# Kept out of the release zip (git archive): users need the app, not its tests.
+.github                      export-ignore
+tests                        export-ignore
+docs/*.png                   export-ignore
+.editorconfig                export-ignore
+.gitattributes               export-ignore
+.gitignore                   export-ignore
+PSScriptAnalyzerSettings.psd1 export-ignore

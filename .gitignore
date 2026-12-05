@@ -1,0 +1,19 @@
+# Burrow's runtime data lives in %LOCALAPPDATA%\Burrow, but a BURROW_DATA
+# pointed at the repo must never be committed.
+logs/
+*.log
+burrow-history.csv
+whitelist.txt
+burrow-whitelist.txt
+
+# Test output
+testResults.xml
+coverage.xml
+
+# Editors and OS
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+desktop.ini
+.DS_Store
